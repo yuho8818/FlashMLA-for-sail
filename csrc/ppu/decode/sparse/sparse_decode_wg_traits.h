@@ -797,7 +797,7 @@ struct Hs64HeadSplitTraits : Hs64Traits<HeadDimK, true, Arch, true, true> {
     using SmemCopyAtomQ = Copy_Atom<SmemCopyOpQ, typename Base::InputT>;
     // sP read atom for the PV A-operand over a (32, 64) P tile.
     using SmemCopyAtomP = Copy_Atom<
-        PPU_TSM_LD_SWZL<typename Base::InputT, kBlockM, kBlockN, false, false, 1>,
+        PPU_TSM_LD_SWZL<typename Base::InputT, kBlockM, Base::kBlockN, false, false, 1>,
         typename Base::InputT>;
 
     // M32 P layout (swizzle identical to Base's; only the row count shrinks).
@@ -870,7 +870,10 @@ struct Hs64HeadSplitTraits : Hs64Traits<HeadDimK, true, Arch, true, true> {
         // (2,4) cross-cut: 2 WGs x 4 N-warps partial max staging.
         cute::array_aligned<float, 8 * kBlockM> smem_cross_n_reduction;
         static constexpr size_t kSPElems = size_t{2} * kBlockM * Base::kBlockN;
-        static constexpr size_t kSPAlign = size_t{kBlockM} * Base::kBlockN * sizeof(InputT);
+        // Keep the M64 cube alignment (8192): the fused-hooks scratch
+        // (kNormScratchOffset..kPrefillSinkOffset) must fit between this
+        // array and smem_sP, and a 4096 alignment leaves too little padding.
+        static constexpr size_t kSPAlign = 8192;
         cute::array_aligned<InputT, kSPElems, kSPAlign> smem_sP;
         cute::array_aligned<unsigned int, 4 * Base::kValidWords> smem_valid_indices;
         static constexpr int kNumKBarriers = 2;

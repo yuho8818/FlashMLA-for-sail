@@ -501,8 +501,9 @@ struct FusedHs64Traits : Base {
     template<typename T, typename TensorO>
     static __forceinline__ __device__ void store_fused_output(
         TensorO& rO, const float* rNorm, char* sO_addr,
-        const Flash_fwd_mla_params& params, int batch_idx, int, int,
-        int num_valid_seq_q, int warpgroup_idx, int idx_in_warpgroup) {
+        const Flash_fwd_mla_params& params, int batch_idx, int k_head_idx,
+        int m_block_idx, int num_valid_seq_q, int warpgroup_idx,
+        int idx_in_warpgroup) {
         static_assert(!WideOutput || (Base::kIsPrefill && (Base::kGroupPrefillQueries || !Norm))
             || kFusedPackedFp4 || (!Norm && flashmla::dsa::hs64::kPackedMain<Base> == 128
                 && flashmla::dsa::hs64::kWorklist<Base> != flashmla::dsa::hs64::Hs64Worklist::Batch)
@@ -659,17 +660,15 @@ struct FusedHs64Traits : Base {
         static_assert(!kCacheOutputInverse || WideOutput);
         float output_scale_inv;
         int output_cache_half = 0;
-        auto quantize_half = [&](const auto& half, int tile_begin, auto scan_only) {
+        auto quantize_half = [&](const auto& half, int tile_begin, auto scan_only) -> float {
             // M64: 512 items = 64 heads x 8 tiles per pass (two passes).
             // M32 head split: 512 items = 32 heads x 16 tiles; each pass
             // handles the 8 tiles of one staged V half.
-            if constexpr (Base::kBlockM == 32) {
-                if (vtile < tile_begin || vtile >= tile_begin + 8) return;
-                if (local_head >= num_valid_seq_q) return;
-            } else {
-                if (!(item < 64 * 8 && head < num_valid_seq_q)) return;
-            }
-            {
+            const bool qh_active = Base::kBlockM == 32
+                ? (vtile >= tile_begin && vtile < tile_begin + 8 &&
+                   local_head < num_valid_seq_q)
+                : (item < 64 * 8 && head < num_valid_seq_q);
+            if (qh_active) {
                 const int tile = Base::kBlockM == 32 ? vtile : item / 64 + tile_begin;
                 alignas(16) float values[32];
                 constexpr bool kZeroNanAtPack = (T::kSinglePrefillPair || T::kMidQSaturatingPack)
