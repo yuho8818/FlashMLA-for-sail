@@ -254,9 +254,14 @@ fused_norm_rope_attn_rope_cast_prefill_fp8_kernel(
                 x[j] = float(e[j]);
                 x[8 + j] = float(e2[j]);
             }
-            const float qnorm = EnableNorm ? sNorm[qrow] : 1.f;
-            CUTLASS_PRAGMA_UNROLL
-            for (int j = 0; j < 16; ++j) x[j] *= qnorm;
+            // The optional RMS norm is applied to the SCORES (see the fold on
+            // acc_s in the main loop), exactly like the BF16 five-in-one
+            // (fused_v41_hs64.cuh scales the QK fragment by norm[row]) and
+            // the decode FP8's scale_fused_scores -- never to the staged Q.
+            // The V523-S66 expose matrix caught this arm multiplying it twice
+            // (staging *and* the score fold => n^2): norm=1 cases diverged
+            // from the BF16 arm by O_rel 270%/lse_rel 467% while every norm=0
+            // case passed.
             if (col >= 448) {  // rope dims [448, 512) of the LOGICAL column
                 CUTLASS_PRAGMA_UNROLL
                 for (int j = 0; j < 16; j += 2) {
