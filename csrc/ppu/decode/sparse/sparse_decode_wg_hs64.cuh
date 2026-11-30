@@ -5967,8 +5967,11 @@ __forceinline__ __device__ void hs64_attention(
         params.topk == 2048 && params.topk_len_ptr == nullptr &&
         params.extra_topk < 0;
     // [S63-A3] Switch for the trailing-barrier experiment (see the loop tail).
-    // false = unchanged behaviour.
-    constexpr bool kS63DropTailBarrier = true;
+    // false = unchanged behaviour (baseline barrier kept). Default flipped back
+    // to false after the A3 measurement: dropping the barrier was proven
+    // correct but performance-neutral, and this branch is kept as negative
+    // evidence only (review M-6).
+    constexpr bool kS63DropTailBarrier = false;
 
     const int batch_step = kWorklist<T> == Hs64Worklist::Single ? 1 : int(gridDim.z);
 #pragma unroll 1
