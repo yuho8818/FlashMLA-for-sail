@@ -138,6 +138,11 @@ struct FusedHs64DirectTraits : FusedHs64Traits<false,
     using SharedMemoryPlan = typename Base::SharedMemoryPlan;
     static_assert(!PerTokenScale || Arch == 89);
     static constexpr bool kFusedDirectQueries = true;
+    // [V523-S70] Query-boundary decoupling: enable the split output store +
+    // next-query prolog pre-staging on the direct arm. Requires the
+    // register-cached quantize path (PerTokenScale) so the K banks are free
+    // once the amax scan publishes the group scales.
+    static constexpr bool kS70QbdOutput = PerTokenScale && Arch == 89;
     static constexpr bool kUseRowUnits = RowUnits;
     static constexpr bool kV41FloatKV = FloatKV;
     // Consecutive owned queries alternate the existing two RoPE slots.

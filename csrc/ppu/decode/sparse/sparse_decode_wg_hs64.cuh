@@ -166,6 +166,14 @@ template<typename T, typename = void> inline constexpr bool kHs64LegacyInt8 = fa
 template<typename T>
 inline constexpr bool kHs64LegacyInt8<T, std::void_t<decltype(T::kLegacyInt8)>> = T::kLegacyInt8;
 
+// [V523-S70] Query-boundary decoupling flag: the direct arm opts in through
+// FusedHs64DirectTraits::kS70QbdOutput (see lb1_analysis.md §1.2/§4.3).
+template<typename T, typename = void>
+inline constexpr bool kS70QbdOutputFlag = false;
+template<typename T>
+inline constexpr bool kS70QbdOutputFlag<T, std::void_t<decltype(T::kS70QbdOutput)>> =
+    T::kS70QbdOutput;
+
 template<typename T>
 inline constexpr bool kHs64FusedDirectQueries = [] {
     if constexpr (Hs64HasFusedHooks<T>::value) return T::kFusedDirectQueries;
@@ -5968,10 +5976,24 @@ __forceinline__ __device__ void hs64_attention(
         params.extra_topk < 0;
 
     const int batch_step = kWorklist<T> == Hs64Worklist::Single ? 1 : int(gridDim.z);
+    // [V523-S70] Query-boundary decoupling: on the direct arm the epilogue
+    // pre-stages the NEXT query's prolog K pair (block 0 by WG0 into K bank 0
+    // + the even-high bank, block 1 by WG1 into K bank 1) while the output
+    // store drains, so the gather latency leaves the next query's critical
+    // path. The loads are the prolog's own calls verbatim -- same barriers,
+    // same tile order, same arrival pattern -- only the issue time moves.
+    constexpr bool kS70QbdDirect = kHs64FusedDirectQueries<T> && ALLOW_EXTRA &&
+        Hs64HasFusedHooks<T>::value && kS70QbdOutputFlag<T>;
+    // Loop-carried hand-off: set by query i's epilogue after it issued the
+    // pair, consumed by query i+1's prolog to skip the duplicate issue.
+    bool s70_staged_next = false;
 #pragma unroll 1
 #pragma clang loop licm(disable)
     for (int batch_idx = begin_idx; batch_idx <= end_idx; batch_idx += batch_step) {
         const int next_batch_idx = batch_idx + batch_step;
+        // [V523-S70] Consume the previous epilogue's pre-staging hand-off.
+        const bool s70_prestaged = kS70QbdDirect && s70_staged_next;
+        s70_staged_next = false;
         const int length_row = kWorklist<T> == Hs64Worklist::Flat ? batch_idx / params.q_orig : batch_idx;
         constexpr int kBlockN = T::kBlockN;
         const int n_split_idx = batch_idx == begin_idx ? begin_n_split_idx : 0;
@@ -6071,10 +6093,17 @@ __forceinline__ __device__ void hs64_attention(
         // Prolog initializes them, and each load call updates its own idx.
         int pre_token_idx0[T::kGmemPasses];   // for block0/nxt_block0 (even block)
         int pre_token_idx1[T::kGmemPasses];   // for block1/nxt_block1 (odd block)
-        CUTLASS_PRAGMA_UNROLL
-        for (int p = 0; p < T::kGmemPasses; ++p) {
-            pre_token_idx0[p] = -1;
-            pre_token_idx1[p] = -1;
+        // [V523-S70] With a pre-staged pair the previous epilogue's early
+        // issue left slot 0 holding the block-2 (WG0) / block-3 (WG1) token
+        // index -- exactly the state the classic prolog leaves after its own
+        // loads. The reset would clobber it, so it is gated alongside the
+        // prolog issue it replaces.
+        if (!(kS70QbdDirect && s70_prestaged)) {
+            CUTLASS_PRAGMA_UNROLL
+            for (int p = 0; p < T::kGmemPasses; ++p) {
+                pre_token_idx0[p] = -1;
+                pre_token_idx1[p] = -1;
+            }
         }
 
         // Explicit __ldg pre-fetch for the FIRST round (block 0 for wg0, block 1 for wg1).
@@ -6136,13 +6165,20 @@ __forceinline__ __device__ void hs64_attention(
             // WG0: prolog loads block0 (uses idx0), main loop first loads nxt_block0=block2, nxt_block1=block3
             // idx0: prefetch block0 (prolog), will be updated to block2 by prolog load
             // idx1: prefetch block3 (first main loop nxt_block1)
-            prefetch_tok(start_block_idx, pre_token_idx0, batch_idx);
+            // [V523-S70] With a pre-staged pair the previous epilogue already
+            // left idx0 holding block 2 (the early issue consumed block 0 and
+            // prefetched block 2 through the same load call), so the block-0
+            // refill must not clobber it. The block-3 refill stays: the
+            // mainloop's own lookahead issue still consumes it.
+            if (!(kS70QbdDirect && s70_prestaged))
+                prefetch_tok(start_block_idx, pre_token_idx0, batch_idx);
             prefetch_tok(start_block_idx + 3, pre_token_idx1, batch_idx);
         } else {
             // WG1: prolog loads block1 (uses idx1), main loop first loads nxt_block1=block3, nxt_block0=block2
             // idx1: prefetch block1 (prolog), will be updated to block3 by prolog load
             // idx0: prefetch block2 (first main loop nxt_block0)
-            prefetch_tok(start_block_idx + 1, pre_token_idx1, batch_idx);
+            if (!(kS70QbdDirect && s70_prestaged))
+                prefetch_tok(start_block_idx + 1, pre_token_idx1, batch_idx);
             prefetch_tok(start_block_idx + 2, pre_token_idx0, batch_idx);
         }
 
@@ -6193,7 +6229,12 @@ __forceinline__ __device__ void hs64_attention(
             }
         } else {
             if (warpgroup_idx == 0) {
-                if (start_block_idx < end_block_idx) {
+                // [V523-S70] A pre-staged pair was already issued by the
+                // previous epilogue with the same two load calls (same
+                // barriers, tile order and arrival pattern), so the prolog
+                // skips the duplicate issue.
+                if (start_block_idx < end_block_idx &&
+                    !(kS70QbdDirect && s70_prestaged)) {
                     // wg0 loads block 0: stage 1 (tiles 0-3 → buf 0) + stage 2 (tiles 4-8 → buf 1)
 
                     auto vi_wg0 = smem_valid_indices(prolog_vi_wg0, _);
@@ -6240,7 +6281,8 @@ __forceinline__ __device__ void hs64_attention(
 
                 }
             } else {
-                if (start_block_idx+1 < end_block_idx) {
+                if (start_block_idx+1 < end_block_idx &&
+                    !(kS70QbdDirect && s70_prestaged)) {
                     // wg1 loads block 1: stage 1 (tiles 0-3 → buf 1) + stage 2 (tiles 4-8 → buf 0)
 
                     auto vi_wg1 = smem_valid_indices(prolog_vi_wg1, _);
@@ -7071,9 +7113,76 @@ __forceinline__ __device__ void hs64_attention(
                 }
             }
 
-            store_o<T, true>(rO, gO, T::kUsePv2x4 ? rL_pv : rL,
-                             sO_addr, params, batch_idx, k_head_idx,
-                             m_block_idx, num_valid_seq_q, warpgroup_idx, idx_in_warpgroup);
+            // [V523-S70] Query-boundary decoupling: split the output store at
+            // the group-scale publication point. Phase 0's amax scan is the
+            // staging's last reader, so BOTH K banks are free once it returns
+            // -- issue the next query's prolog K pair there (the prolog's own
+            // two load calls verbatim: same barriers, tile order and arrival
+            // pattern, only the issue time moves). The gather latency then
+            // hides under phase 1's quantize/store drain instead of sitting
+            // on the next query's critical path (lb1_analysis.md §1.2).
+            if constexpr (kS70QbdDirect) {
+                const float s70_scale_inv = T::template store_fused_output_qbd<T, 0>(
+                    rO, T::kUsePv2x4 ? rL_pv : rL, sO_addr, params, batch_idx,
+                    num_valid_seq_q, warpgroup_idx, idx_in_warpgroup);
+                if (next_batch_idx <= end_idx) {
+                    // Mirror the query-top derivation for the next row
+                    // (direct starts every query at block 0).
+                    int s70_next_seqlen = params.topk;
+                    if (params.topk_len_ptr)
+                        s70_next_seqlen = min(max(__ldg(params.topk_len_ptr + next_batch_idx), 0),
+                                              params.topk);
+                    const int s70_next_kpad = cute::round_up(max(s70_next_seqlen, 1), kBlockN * 2);
+                    int s70_next_extra = 0, s70_next_ori = -1;
+                    if (params.extra_topk >= 0) {
+                        s70_next_extra = params.extra_topk_len_ptr
+                            ? __ldg(params.extra_topk_len_ptr + next_batch_idx)
+                            : params.extra_topk;
+                        s70_next_extra = min(max(s70_next_extra, 0), params.extra_topk);
+                        s70_next_ori = cute::ceil_div(s70_next_kpad, kBlockN);
+                    }
+                    const int s70_next_end_blk = (s70_next_kpad +
+                        cute::round_up(s70_next_extra, kBlockN * 2)) / kBlockN;
+                    if (warpgroup_idx == 0) {
+                        if (0 < s70_next_end_blk) {
+                            prefetch_tok(0, pre_token_idx0, next_batch_idx);
+                            load_K_tiles_bf16<T::kStage1KTiles, 8, true, T, false, T::kUseEvenHighBank>(
+                                params, cur_sK0, next_batch_idx, 0, s70_next_seqlen,
+                                &barriers_K0[1], idx_in_warpgroup, s70_next_ori,
+                                smem_valid_indices, 0, pre_token_idx0, 2,
+                                s70_next_end_blk, s70_next_extra);
+                            load_K_tiles_bf16<0, T::kStage1KTiles, true, T, true, true>(
+                                params, cur_sK0, next_batch_idx, 0, s70_next_seqlen,
+                                &barriers_K0[0], idx_in_warpgroup, s70_next_ori,
+                                smem_valid_indices, 0, pre_token_idx0, 2,
+                                s70_next_end_blk, s70_next_extra);
+                            s70_staged_next = true;
+                        }
+                    } else {
+                        if (1 < s70_next_end_blk) {
+                            prefetch_tok(1, pre_token_idx1, next_batch_idx);
+                            load_K_tiles_bf16<T::kStage1KTiles, T::kNumKTiles, true, T, false, true>(
+                                params, cur_sK1, next_batch_idx, 1, s70_next_seqlen,
+                                &barriers_K1[1], idx_in_warpgroup, s70_next_ori,
+                                smem_valid_indices, 2, pre_token_idx1, 3,
+                                s70_next_end_blk, s70_next_extra);
+                            load_K_tiles_bf16<0, T::kStage1KTiles, true, T>(
+                                params, cur_sK1, next_batch_idx, 1, s70_next_seqlen,
+                                &barriers_K1[0], idx_in_warpgroup, s70_next_ori,
+                                smem_valid_indices, 2, pre_token_idx1, 3,
+                                s70_next_end_blk, s70_next_extra);
+                            s70_staged_next = true;
+                        }
+                    }
+                }
+                T::template store_fused_output_qbd<T, 1>(
+                    rO, nullptr, sO_addr, params, batch_idx,
+                    num_valid_seq_q, warpgroup_idx, idx_in_warpgroup, s70_scale_inv);
+            } else {
+                store_o<T, true>(rO, gO, T::kUsePv2x4 ? rL_pv : rL,
+                                 sO_addr, params, batch_idx, k_head_idx,
+                                 m_block_idx, num_valid_seq_q, warpgroup_idx, idx_in_warpgroup);
+            }
 
             int i = threadIdx.x;
             if (i < num_valid_seq_q) {

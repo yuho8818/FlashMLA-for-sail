@@ -998,6 +998,267 @@ struct FusedHs64Traits : Base {
             }
         }
     }
+
+    // [V523-S70] Query-boundary decoupling: the direct arm's output store,
+    // split at the group-scale publication point. Phase 0 stages the FP32
+    // image into BOTH retired K banks, scans it for the per-group amax and
+    // publishes the scales. Phase 1 quantizes from the rO register cache
+    // and writes the global FP8/SF stores. Between the two phases the K
+    // banks are provably free (the scan was their last reader), so the
+    // caller pre-stages the next query's prolog K pair there; the gather
+    // latency then overlaps phase 1's quantize/store drain instead of
+    // sitting on the next query's critical path (lb1_analysis.md §1.2).
+    //
+    // The split keeps store_fused_output's exact arithmetic for this
+    // instantiation: same staged values, same sink/rope application order,
+    // same amax reduction, same packed bytes. Only the instruction schedule
+    // between the two phases changes.
+    template <typename T, int PHASE, typename TensorO>
+    static __forceinline__ __device__ float store_fused_output_qbd(
+        TensorO& rO, const float* rNorm, char* sO_addr,
+        const Flash_fwd_mla_params& params, int batch_idx,
+        int num_valid_seq_q, int warpgroup_idx, int idx_in_warpgroup,
+        float s70_scale_inv = 0.0f) {
+        static_assert(!Norm && WideOutput && PerTokenScale && !kFusedPackedFp4 &&
+                      !kRegisterOutputRope && !Base::kIsPrefill &&
+                      T::kFusedDirectQueries && !Base::kHasExtraKTile &&
+                      !Base::kParkQ5Fragment);
+        static_assert(PHASE == 0 || PHASE == 1);
+        const auto& fused = static_cast<const FusedParams&>(params);
+        const OutputFormat output_format = OutputFormat::FP8;
+        const bool int8_output = false;
+        Tensor rowcol = make_tensor(rO.data(),
+            flashmla::dsa::hs64::hs64_convert_layout_acc_rowcol<T>(rO.layout()));
+        static_assert(decltype(size<0>(rowcol))::value == 4);
+        static_assert(decltype(size<1>(rowcol))::value == 16);
+        const bool deferred_sink = T::kDeferPrefillSink &&
+            (T::kAlignedQWithSink || params.attn_sink_ptr != nullptr);
+        const int item = threadIdx.x;
+        const int head = item % 64;
+        const float* rope = q_rope<T>(fused, batch_idx);
+        extern __shared__ char wksp_buf[];
+        auto& plan = *reinterpret_cast<SharedMemoryPlan*>(wksp_buf);
+        auto* sink_scales = reinterpret_cast<float*>(wksp_buf + kNormOffset);
+        if constexpr (PHASE == 0) {
+            if (T::kDeferPrefillSink) {
+                if (deferred_sink && item < 64) {
+                    // The prolog to the output epilogue published both WG sums.
+                    const float sum = plan.sL_reduction_wksp[head] + plan.sL_reduction_wksp[head + 128];
+                    float denominator = sum;
+                    if (params.attn_sink_ptr != nullptr) {
+                        const auto* sink_logits = reinterpret_cast<const float*>(wksp_buf + kPrefillSinkOffset);
+                        const float sink = sink_logits[head];
+                        denominator += expf(sink - plan.smem_sM[head] * (float)M_LN2);
+                    }
+                    sink_scales[head] = sum == 0.0f || sum != sum ? __uint_as_float(0x7fc00000u)
+                        : __fdividef(1.0f, denominator);
+                }
+            }
+            if (!deferred_sink) {
+                #pragma unroll
+                for(int mi = 0; mi < 4; ++mi) {
+                    #pragma unroll
+                    for (int ni = 0; ni < 16; ++ni) rowcol(mi, ni) /= rNorm[mi];
+                }
+            }
+        }
+        typename T::TiledMmaPV mma;
+        auto copy_c = make_tiled_copy_C(typename T::SmemCopyAtomOaccum{}, mma);
+        auto thr = copy_c.get_slice(idx_in_warpgroup);
+        Tensor src = thr.retile_S(rO);
+        static_assert(sizeof(plan.smem_sP) >= (64 + 8) * sizeof(float));
+        auto* group_partials = reinterpret_cast<float*>(plan.smem_sP.data());
+        auto* group_scales = group_partials + 64;
+        auto flush_group_scales = [&] {
+            // Publish global SF with the final FP8 stores. The scale
+            // publication barrier then has only shared-memory writes.
+            if (threadIdx.x < 8)
+                reinterpret_cast<float*>(fused.out_sf)[int64_t(batch_idx) * fused.stride_out_sf_token
+                    + int64_t(threadIdx.x) * fused.stride_out_sf_group] = group_scales[threadIdx.x];
+        };
+        float output_scale_inv = s70_scale_inv;
+        int output_cache_half = 0;
+        auto quantize_half = [&](const auto& half, int tile_begin, auto scan_only) {
+            if(item < 64 * 8 && head < num_valid_seq_q) {
+                const int tile = item / 64 + tile_begin;
+                alignas(16) float values[32];
+                if constexpr (decltype(scan_only)::value) {
+                    // Scan pass: read this thread's (head, tile) chunk from the
+                    // staged FP32 image, apply the sink scale and the partial
+                    // output rope, cache the processed values into rO, and
+                    // return the chunk's amax contribution.
+                    const int col = (tile & 7) * 32;
+                    constexpr bool kReuseTileOffset = T::kCacheRms ||
+                        (T::kCachePrefillRope && !kFusedPackedFp4) || T::kVectorPrefillOutput;
+                    const int tile_offset = kReuseTileOffset
+                        ? int(half.layout()(make_coord(head, col))) : 0;
+                    #pragma unroll
+                    for(int i = 0; i < 32; i += 4) {
+                        const float* chunk;
+                        if constexpr (kReuseTileOffset) {
+                            // The column increment changes no source bits of Swizzle<3,3,3>.
+                            chunk = cute::raw_pointer_cast(half.data()) + (tile_offset ^ i);
+                        } else {
+                            chunk = &half(head, col + i);
+                        }
+                        *reinterpret_cast<float4*>(values + i) =
+                            *reinterpret_cast<const float4*>(chunk);
+                    }
+                    if constexpr (T::kDeferPrefillSink) {
+                        if (deferred_sink) {
+                            const float factor = sink_scales[head];
+                            #pragma unroll
+                            for (int i = 0; i < 32; ++i) {
+                                const float scaled = values[i] * factor;
+                                values[i] = scaled == scaled ? scaled : 0.0f;
+                            }
+                        }
+                    }
+                    if(tile >= 14) {
+                        #pragma unroll
+                        for(int i = 0; i < 32; i += 2) {
+                            const int pair = (tile - 14) * 16 + i / 2;
+                            const float2 rotated = apply_rope(float2{values[i], values[i + 1]},
+                                rope_coeff<T>(rope, pair), -rope_coeff<T>(rope, 32 + pair));
+                            values[i] = rotated.x;
+                            values[i + 1] = rotated.y;
+                        }
+                    }
+                    #pragma unroll
+                    for (int i = 0; i < 32; ++i) rO(output_cache_half * 32 + i) = values[i];
+                    // Unsigned abs-bit max also detects every Inf/NaN.
+                    // fmax alone can hide NaN and cannot certify finiteness.
+                    uint32_t m0 = 0, m1 = 0, m2 = 0, m3 = 0;
+                    #pragma unroll
+                    for (int i = 0; i < 32; i += 4) {
+                        const uint32_t b0 = __float_as_uint(values[i]) & 0x7fffffffu;
+                        const uint32_t b1 = __float_as_uint(values[i + 1]) & 0x7fffffffu;
+                        const uint32_t b2 = __float_as_uint(values[i + 2]) & 0x7fffffffu;
+                        const uint32_t b3 = __float_as_uint(values[i + 3]) & 0x7fffffffu;
+                        m0 = max(m0, b0); m1 = max(m1, b1);
+                        m2 = max(m2, b2); m3 = max(m3, b3);
+                    }
+                    const uint32_t magnitude_max = max(max(m0, m1), max(m2, m3));
+                    const bool bounded_finite = magnitude_max < 0x7f800000u;
+                    float amax = bounded_finite ? __uint_as_float(magnitude_max) : 0.0f;
+                    if (!bounded_finite) {
+                        #pragma unroll
+                        for(int i = 0; i < 32; i += 4) {
+                            amax = fmaxf(amax, fabsf(values[i]));
+                            amax = fmaxf(amax, fabsf(values[i + 1]));
+                            amax = fmaxf(amax, fabsf(values[i + 2]));
+                            amax = fmaxf(amax, fabsf(values[i + 3]));
+                        }
+                    }
+                    amax = fmaxf(1e-4f, amax);
+                    return amax;
+                } else {
+                    // Quantize pass: the register cache holds the sink-scaled,
+                    // rope-rotated image produced by phase 0's scan.
+                    #pragma unroll
+                    for (int i = 0; i < 32; ++i) values[i] = rO(output_cache_half * 32 + i);
+                }
+                const int group = head / 8;
+                const int in_group = head & 7;
+                const int64_t out_offset = int64_t(batch_idx) * (64 * 512)
+                    + group * 4096 + tile * 256 + in_group * 32;
+                if constexpr (!decltype(scan_only)::value) {
+                    if (output_format == OutputFormat::BF16) {
+                        #pragma unroll
+                        for (int i = 0; i < 32; ++i) {
+                            output::store_bf16(fused.out_fp8, out_offset + i, values[i]);
+                        }
+                        return 0.0f;
+                    }
+                }
+                float scale_inv;
+                if constexpr (PerTokenScale) {
+                    scale_inv = output_scale_inv;
+                } else {
+                    const float scale = output::quant_scale(0.0f, output_format);
+                    const int exponent = int((__float_as_uint(scale) - 1u) >> 23) + 1 - 127;
+                    scale_inv = __uint_as_float(uint32_t(127 - exponent) << 23);
+                }
+                alignas(16) uint8_t packed[32];
+                auto* pairs = reinterpret_cast<uint16_t*>(packed);
+                #pragma unroll
+                for(int i = 0; i < 32; i += 2) {
+                    pairs[i / 2] = splitkv::fp8_pair_from_float(
+                        values[i] * scale_inv, values[i + 1] * scale_inv);
+                }
+                auto* out = reinterpret_cast<uint4*>(fused.out_fp8 + out_offset);
+                const auto* words = reinterpret_cast<const uint4*>(packed);
+                out[0] = words[0];
+                out[1] = words[1];
+            }
+            return 0.0f;
+        };
+        auto publish_group_scales = [&](float amax) {
+            // Eight adjacent lanes cover eight heads at the same V tile. Each
+            // thread first combines both of its tiles, then the CTA combines
+            // the eight tile-pair partials for each 4096-element WV group.
+            #pragma unroll
+            for (int offset = 4; offset >= 1; offset /= 2) {
+                amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, offset, 8));
+            }
+            if ((threadIdx.x & 7) == 0) group_partials[threadIdx.x / 8] = amax;
+            __syncthreads();
+            if (threadIdx.x < 8) {
+                const int group = threadIdx.x;
+                float group_amax = 1e-4f;
+                #pragma unroll
+                for (int tile_pair = 0; tile_pair < 8; ++tile_pair) {
+                    group_amax = fmaxf(group_amax, group_partials[tile_pair * 8 + group]);
+                }
+                const float scale = output::quant_scale(group_amax, output_format);
+                group_scales[group] = scale;
+            }
+            __syncthreads();
+        };
+        using HalfLayout = typename T::SmemLayoutO_Half64x256;
+        // Phase 0: stage both FP32 halves into the retired K banks, scan them
+        // for the per-group amax while caching the sink-scaled, rope-rotated
+        // image into rO, and publish the group scales. The scan passes are the
+        // staging's last readers, so both K banks are free on return.
+        if constexpr (PHASE == 0) {
+            auto stage_half = [&](auto& half) {
+                static_assert(!T::kUsePairedCubes);
+                Tensor dst = thr.partition_D(half);
+                cute::copy(copy_c, src, dst);
+            };
+            // The next-Q copy uses sQ. Both retired K banks are reserved for O.
+            constexpr int half_elements = cosize_v<HalfLayout>;
+            static_assert(sizeof(plan.smem_sK) >= 2 * half_elements * sizeof(float));
+            auto* staging = reinterpret_cast<float*>(plan.smem_sK.data());
+            auto stage = make_tensor(make_smem_ptr(staging + warpgroup_idx * half_elements), HalfLayout{});
+            stage_half(stage);
+            __syncthreads();
+            float amax = 0.0f;
+            #pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                auto half = make_tensor(make_smem_ptr(staging + pass * half_elements), HalfLayout{});
+                output_cache_half = pass;
+                amax = fmaxf(amax, quantize_half(half, pass * 8, std::true_type{}));
+            }
+            publish_group_scales(amax);
+            // The published FP32 scale stays unchanged across both halves.
+            output_scale_inv = __fdividef(1.0f, group_scales[head / 8]);
+            return output_scale_inv;
+        } else {
+            // Phase 1: both K banks are free from here. The caller pre-staged
+            // the next query's prolog pair between the phases; quantize from
+            // the rO register cache and drain the global stores.
+            #pragma unroll
+            for (int pass = 0; pass < 2; ++pass) {
+                output_cache_half = pass;
+                quantize_half(reinterpret_cast<const float*>(sO_addr), pass * 8, std::false_type{});
+            }
+            flush_group_scales();
+            // The next attention iteration may reuse P for score tiles.
+            __syncthreads();
+            return 0.0f;
+        }
+    }
 };
 
 }
