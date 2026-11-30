@@ -96,7 +96,7 @@ fused_norm_rope_attn_rope_cast_prefill_fp8_kernel(
     float *__restrict__ gMaxLogits,         // [s_q, h_q]
     float *__restrict__ gLse,                // [s_q, h_q]
     float sm_scale_log2, float rms_norm_eps, int topk, int s_kv, int n_wv_group,
-    int64_t q_stride, int64_t idx_stride) {
+    int64_t q_stride, int64_t idx_stride, uint8_t *__restrict__ gDump) {
     using Traits = FusedFp8PrefillTraits<BM, MaxTopk>;
     constexpr int NTHR = Traits::Threads, QK_THREADS = Traits::QKThreads;
     constexpr int BN = FUSED_BN, DV = FUSED_DV;
@@ -241,10 +241,18 @@ fused_norm_rope_attn_rope_cast_prefill_fp8_kernel(
             const auto *e = reinterpret_cast<const cutlass::bfloat16_t *>(&lo);
             const auto *e2 = reinterpret_cast<const cutlass::bfloat16_t *>(&hi);
             float x[16];
+            // lo/hi are the two consecutive 8-element halves of the source
+            // granule, so x must be their concatenation.  Interleaving them
+            // (x[2j]=e[j], x[2j+1]=e2[j], the S61 original) permutes dims
+            // within every 16-dim granule: max-preserving, head-preserving --
+            // invisible to one-hot max/head probes -- but wrong for any
+            // content that varies inside a granule, and it also pairs the
+            // wrong dims for RoPE.  Caught by the V523-S66 staged-Q dump
+            // (sQt matched e4(q_nat) at only 13.8%).
             CUTLASS_PRAGMA_UNROLL
             for (int j = 0; j < 8; ++j) {
-                x[2 * j] = float(e[j]);
-                x[2 * j + 1] = float(e2[j]);
+                x[j] = float(e[j]);
+                x[8 + j] = float(e2[j]);
             }
             const float qnorm = EnableNorm ? sNorm[qrow] : 1.f;
             CUTLASS_PRAGMA_UNROLL
@@ -312,6 +320,20 @@ fused_norm_rope_attn_rope_cast_prefill_fp8_kernel(
     const int voff = (int)(reinterpret_cast<const uint8_t *>(&sKt0(vrow, vcol)) -
                            reinterpret_cast<const uint8_t *>(pK));
     flashmla_fp8_std::prime_kv_pipeline(issue_K);
+
+    // ---- V523-S66 diagnostic dump (explicit opt-in): q_token 0's staged
+    // Q tile and both K stages, raw smem byte order.  prime_kv_pipeline ended
+    // with a barrier, so Q staging and K stage 0 are visible; stage 1 is
+    // whatever tile 1's gather is landing (documented, only useful when the
+    // dump is read as stage 0 = tile 0).  Pure observation: no smem writes.
+    if (gDump && q_token == 0) {
+        const uint8_t *q8 = reinterpret_cast<const uint8_t *>(pQ);
+        for (int i = tid; i < BM * 512; i += NTHR)
+            gDump[i] = q8[i];
+        const uint8_t *k8 = reinterpret_cast<const uint8_t *>(pK);
+        for (int i = tid; i < 2 * KTILE; i += NTHR)
+            gDump[32768 + i] = k8[i];
+    }
 
     // ---- main loop: E4M3 QK, online softmax, E4M3 P, E4M3 PV ----
     for (int t = 0; t < active_tiles; ++t) {
@@ -414,6 +436,23 @@ fused_norm_rope_attn_rope_cast_prefill_fp8_kernel(
     }
     __syncthreads();
 
+    // ---- V523-S66 diagnostic dump (2): the last tile's staged P (raw smem
+    // byte order) and the final softmax scalars.  The barrier above makes
+    // every warp's sPt/sPsum writes visible.  Float block = 11 * BM values
+    // starting at byte 102400 (sPmax, sRunMax, sRunSum, sPsum, sScale).
+    // Pure observation: no smem writes, no behavior change.
+    if (gDump && q_token == 0) {
+        const uint8_t *p8 = reinterpret_cast<const uint8_t *>(pP);
+        for (int i = tid; i < BM * BN; i += NTHR)
+            gDump[98304 + i] = p8[i];
+        float *df = reinterpret_cast<float *>(gDump + 102400);
+        for (int i = tid; i < 4 * BM; i += NTHR) df[i] = sPmax[i];
+        for (int i = tid; i < BM; i += NTHR) df[4 * BM + i] = sRunMax[i];
+        for (int i = tid; i < BM; i += NTHR) df[5 * BM + i] = sRunSum[i];
+        for (int i = tid; i < 4 * BM; i += NTHR) df[6 * BM + i] = sPsum[i];
+        for (int i = tid; i < BM; i += NTHR) df[10 * BM + i] = sScale[i];
+    }
+
     // ---- per-row epilogue scalars (natural-log domain, sink-aware) ----
     if (tid < BM) {
         const float m = sRunMax[tid];
@@ -500,7 +539,8 @@ void launch_fused_prefill_fp8(
     const void *q, const void *kv, const int *idx, const int *lengths, const float *sink,
     const int *token_positions, const float *cos_sin_cache, uint8_t *out_fp8, float *out_sf,
     float *max_logits, float *lse, float sm_scale_log2, float rms_norm_eps, int topk, int s_kv,
-    int s_q, int n_wv_group, int64_t q_stride, int64_t idx_stride, hggcStream_t stream) {
+    int s_q, int n_wv_group, int64_t q_stride, int64_t idx_stride, hggcStream_t stream,
+    void *dump = nullptr) {
     constexpr int NTHR = FusedFp8PrefillTraits<BM, MaxTopk>::Threads;
     constexpr size_t smem = fused_fp8_prefill_smem<BM, MaxTopk, EnableNorm>();
     static_assert(smem <= 256 * 1024);
@@ -509,7 +549,7 @@ void launch_fused_prefill_fp8(
     kernel<<<dim3(s_q, 1), NTHR, smem, stream>>>(
         q, reinterpret_cast<const E4M3 *>(kv), idx, lengths, sink, token_positions, cos_sin_cache,
         out_fp8, out_sf, max_logits, lse, sm_scale_log2, rms_norm_eps, topk, s_kv, n_wv_group,
-        q_stride, idx_stride);
+        q_stride, idx_stride, reinterpret_cast<uint8_t *>(dump));
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 
