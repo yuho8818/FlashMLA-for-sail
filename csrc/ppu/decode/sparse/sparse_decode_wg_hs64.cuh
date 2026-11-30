@@ -5822,7 +5822,7 @@ __forceinline__ __device__ void hs64_attention(
          cosize_v<typename T::SmemLayoutO> * sizeof(InputT) <=
              cosize_v<typename T::SmemLayoutKDirect> * sizeof(InputT) / T::NUM_K_BUFS));
     char *sO_addr = kStageOutputInRetiredK
-        ? (char *)cute::raw_pointer_cast(sK(_, _, 1).data())
+        ? (char *)cute::raw_pointer_cast(sK(_, _, Int<T::NUM_K_BUFS - 1>{}).data())
         : (char *)plan.smem_sQ.data();
 
     __mbarrier_t *barrier_Q = &(plan.barrier_Q);
@@ -6062,6 +6062,344 @@ __forceinline__ __device__ void hs64_attention(
         const bool is_no_split = T::kIsPrefill || kPackedMain<T> != 0 ||
             kHs64FusedDirectQueries<T> || kV40CompleteQueries<T> ||
             (start_block_idx == 0 && end_block_idx == (total_k / kBlockN));
+
+        if constexpr (T::kHeadSplitCTAs > 1 && !T::kIsPrefill && kHs64FusedDirectQueries<T>) {
+            // ================= V523-S67 head-split serial mainloop =================
+            // One CTA owns kBlockM=32 of this query's 64 heads (m_block_idx).
+            // Single-buffered K, fully serialized: the owning WG (even blocks
+            // WG0, odd blocks WG1) register-relay loads and converts the whole
+            // 64-token block into sK, then runs QK + softmax + the sP publish;
+            // BOTH warpgroups then PV their own V half (WG0 dims [0,256),
+            // WG1 [256,512)) from the shared sP. Two CTA barriers per block
+            // replace the mbarrier weave. Register/occupancy probe: timing is
+            // explicitly not a criterion.
+            auto prefetch_tok_hs = [&](int _blk, int (&_out)[T::kGmemPasses],
+                                       int prefetch_batch_idx) {
+                if (_blk < 0 || _blk >= end_block_idx) {
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int p = 0; p < T::kGmemPasses; ++p) _out[p] = -1;
+                    return;
+                }
+                int _eff;
+                int _index_count;
+                const int *_base;
+                if constexpr (!ALLOW_EXTRA) {
+                    _eff = _blk;
+                    _index_count = params.topk;
+                    _base = hs64_query_indices<false>(params)
+                        + static_cast<int64_t>(prefetch_batch_idx) *
+                            params.indices_batch_stride
+                        + _eff * T::kBlockN;
+                } else {
+                    bool _use_extra =
+                        (ori_block_max >= 0) && (_blk >= ori_block_max);
+                    _eff = _use_extra ? (_blk - ori_block_max) : _blk;
+                    _index_count = _use_extra ? params.extra_topk : params.topk;
+                    _base = _use_extra
+                        ? (hs64_query_indices<true>(params)
+                           + static_cast<int64_t>(prefetch_batch_idx) *
+                               params.extra_indices_batch_stride
+                           + _eff * T::kBlockN)
+                        : (hs64_query_indices<false>(params)
+                           + static_cast<int64_t>(prefetch_batch_idx) *
+                               params.indices_batch_stride
+                           + _eff * T::kBlockN);
+                }
+                const int _lane = idx_in_warpgroup & 31;
+                const int _warp = idx_in_warpgroup >> 5;
+                const int _pair = _lane >> 3;
+                const int _pass = (_lane >> 2) & 1;
+                if constexpr (T::kGuardIndices) {
+                    const int _token = _warp * 4 + _pair + _pass * 32;
+                    _out[0] = _eff * kBlockN + _token < _index_count
+                        ? __ldg(_base + _token) : -1;
+                } else {
+                    _out[0] = __ldg(_base + _warp * 4 + _pair + _pass * 32);
+                }
+                _out[1] = -1;
+            };
+
+            // Q readiness: this query's Q was issued by the prolog (or by the
+            // previous iteration's epilogue). Apply fused RoPE on top.
+            while (!cutlass::arch::test_wait(barrier_Q, cur_phase_Q, 1)) {
+                kernel_sleep_ns();
+            }
+            cur_phase_Q ^= 1u;
+            if constexpr (Hs64HasFusedHooks<T>::value) {
+                T::template finish_fused_q<T>(params, batch_idx, sQ, tidx);
+            }
+
+            // CTA-owned softmax max state.
+            if (threadIdx.x < T::kBlockM) {
+                sM(threadIdx.x) = MAX_INIT_VAL_SM;
+            }
+            __syncthreads();
+
+            Tensor rO = partition_fragment_C((typename T::TiledMmaPV){},
+                Shape<Int<T::BLOCK_SIZE_M>, Int<T::kHeadDimV / 2>>{});
+            float rL[2];
+            rL[0] = rL[1] = 0.0f;
+            cute::fill(rO, 0.);
+
+            // Placeholder fragments: with the Q-caching flags off, every QK
+            // tile takes the sQ path and these are never read.
+            typename T::TiledMma tiled_mma_rQd;
+            auto thr_mma_rQd = tiled_mma_rQd.get_thread_slice(idx_in_warpgroup % T::kMmaThreads);
+            Tensor rQd0 = thr_mma_rQd.partition_fragment_A(
+                local_tile(sQ, Shape<Int<T::kBlockM>, _64>{}, Coord<_0, _0>{}));
+            Tensor rQd1 = thr_mma_rQd.partition_fragment_A(
+                local_tile(sQ, Shape<Int<T::kBlockM>, _64>{}, Coord<_0, _0>{}));
+            Tensor rQd2 = thr_mma_rQd.partition_fragment_A(
+                local_tile(sQ, Shape<Int<T::kBlockM>, _64>{}, Coord<_0, _0>{}));
+            Tensor rQd3 = thr_mma_rQd.partition_fragment_A(
+                local_tile(sQ, Shape<Int<T::kBlockM>, _64>{}, Coord<_0, _0>{}));
+
+            Tensor rPb = make_tensor<typename T::InputT>(
+                partition_fragment_C((typename T::TiledMma){},
+                    Shape<Int<T::BLOCK_SIZE_M>, Int<T::kBlockN>>{}).layout());
+
+            auto sV_local_hs = make_tensor(sK.data(), (typename T::SmemLayoutVDirect){});
+            Tensor sV_wg0 = get_half_V<T, 0>(sV_local_hs);
+            Tensor sV_wg1 = get_half_V<T, 1>(sV_local_hs);
+
+            // Per-thread QK rows (== PV rows for M32: the 2-vs-4 row mismatch
+            // machinery of M64 is unnecessary here).
+            const int hs_row0 = get_AorC_row_idx<T::kAtomLayoutM>(0, idx_in_warpgroup);
+            const int hs_row1 = hs_row0 + 8;
+            const int hs_warp_m = (idx_in_warpgroup / 32) % T::kAtomLayoutM;
+            const int hs_warp_n = (idx_in_warpgroup / 32) / T::kAtomLayoutM;
+            const int hs_lane4 = idx_in_warpgroup % 4;
+
+            #pragma unroll 1
+            for (int block_idx = start_block_idx; block_idx < end_block_idx; ++block_idx) {
+                const bool wg0_owns = (block_idx % 2) == 0;
+                const bool i_own = (warpgroup_idx == 0) == wg0_owns;
+                int hs_pre_tok[T::kGmemPasses] = {-1, -1};
+                if (i_own) {
+                    prefetch_tok_hs(block_idx, hs_pre_tok, batch_idx);
+                    load_K_tiles_bf16<0, 8, ALLOW_EXTRA, T, /*DO_PREFETCH=*/false>(
+                        params, sK, batch_idx, block_idx, seqlen_k,
+                        &barriers_K0[0], idx_in_warpgroup, ori_block_max,
+                        smem_valid_indices, 2 * warpgroup_idx, hs_pre_tok,
+                        block_idx, end_block_idx, extra_seqlen_k);
+                }
+                __syncthreads();  // publish sK + validity to both WGs
+
+                if (i_own) {
+                    Tensor rP = partition_fragment_C((typename T::TiledMma){},
+                        Shape<Int<T::BLOCK_SIZE_M>, Int<T::kBlockN>>{});
+                    // QK tile order matches the baseline per WG: WG0 low->high,
+                    // WG1 high->low (the weave's phase order).
+                    if (wg0_owns) {
+                        warpgroup_cooperative_qkt_gemm<T, 5>(
+                            sQ, sK, sK, rP, rQd0, rQd1, rQd2, rQd3,
+                            barriers_K0, cur_phase_K0, idx_in_warpgroup);
+                        warpgroup_cooperative_qkt_gemm<T, 6>(
+                            sQ, sK, sK, rP, rQd0, rQd1, rQd2, rQd3,
+                            barriers_K0, cur_phase_K0, idx_in_warpgroup);
+                    } else {
+                        warpgroup_cooperative_qkt_gemm<T, 6>(
+                            sQ, sK, sK, rP, rQd0, rQd1, rQd2, rQd3,
+                            barriers_K0, cur_phase_K0, idx_in_warpgroup);
+                        warpgroup_cooperative_qkt_gemm<T, 5>(
+                            sQ, sK, sK, rP, rQd0, rQd1, rQd2, rQd3,
+                            barriers_K0, cur_phase_K0, idx_in_warpgroup);
+                    }
+
+                    // ---- softmax (wg0_bunch_0 adapted to (2,4), 4 N-warps) ----
+                    int r_valid[4];
+                    {
+                        const int base0 = hs_warp_n * 16 + hs_lane4 * T::kScoreLaneStride;
+                        const int base1 = base0 + 8;
+                        hs64_load_valid_pair<T>(smem_valid_indices, 2 * warpgroup_idx,
+                            base0, r_valid[0], r_valid[1]);
+                        hs64_load_valid_pair<T>(smem_valid_indices, 2 * warpgroup_idx,
+                            base1, r_valid[2], r_valid[3]);
+                    }
+                    float new_max[2];
+                    float scale_for_old[2];
+                    // Both rows share one cross-N exchange round: their slots
+                    // are row-indexed and disjoint. old_max is captured before
+                    // the exchange barrier so no thread can observe another
+                    // thread's sM update for this block (read-before-write).
+                    float old_max[2];
+                    old_max[0] = sM(hs_row0);
+                    old_max[1] = sM(hs_row1);
+                    {
+                        float cur_max[2];
+                        CUTLASS_PRAGMA_UNROLL
+                        for (int lr = 0; lr < 2; ++lr) {
+                            const int row_idx = lr ? hs_row1 : hs_row0;
+                            float cm = MAX_INIT_VAL;
+                            CUTLASS_PRAGMA_UNROLL
+                            for (int i = lr ? 2 : 0; i < size(rP); i += 4) {
+                                const int g = i / 4;
+                                hs64_acc<T>(rP, i)   = r_valid[2 * g]     ? hs64_acc<T>(rP, i)   : MAX_INIT_VAL;
+                                hs64_acc<T>(rP, i+1) = r_valid[2 * g + 1] ? hs64_acc<T>(rP, i+1) : MAX_INIT_VAL;
+                                cm = max(cm, max(hs64_acc<T>(rP, i), hs64_acc<T>(rP, i+1)));
+                            }
+                            cm = max(cm, __shfl_xor_sync(0xffffffff, cm, 1));
+                            cm = max(cm, __shfl_xor_sync(0xffffffff, cm, 2));
+                            cur_max[lr] = cm;
+                        }
+                        if (hs_lane4 == 0) {
+                            smem_cross_n_reduction[(warpgroup_idx * 4 + hs_warp_n) * T::kBlockM + hs_row0] = cur_max[0];
+                            smem_cross_n_reduction[(warpgroup_idx * 4 + hs_warp_n) * T::kBlockM + hs_row1] = cur_max[1];
+                        }
+                        {
+                            const int xbar = 7 + (int)(threadIdx.x >> 8) * 2 + hs_warp_m;
+                            hs64_shared_exchange_sync<T>(xbar, 128);
+                        }
+                        CUTLASS_PRAGMA_UNROLL
+                        for (int lr = 0; lr < 2; ++lr) {
+                            float cm = cur_max[lr];
+                            CUTLASS_PRAGMA_UNROLL
+                            for (int n = 0; n < 4; ++n) {
+                                cm = max(cm,
+                                    smem_cross_n_reduction[(warpgroup_idx * 4 + n) * T::kBlockM + (lr ? hs_row1 : hs_row0)]);
+                            }
+                            // Scale into log2 units, then merge the running max.
+                            cm *= params.scale_softmax_log2;
+                            new_max[lr] = max(old_max[lr], cm);
+                            scale_for_old[lr] = exp2f(old_max[lr] - new_max[lr]);
+                        }
+                    }
+                    if (hs_lane4 == 0 && hs_warp_n == 0) {
+                        sScale0(hs_row0) = scale_for_old[0];
+                        sScale0(hs_row1) = scale_for_old[1];
+                        sM(hs_row0) = new_max[0];
+                        sM(hs_row1) = new_max[1];
+                    }
+                    // exp2 + per-thread partial sums (rL stays partial over
+                    // this thread's 4 columns; merged in the epilogue).
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int lr = 0; lr < 2; ++lr) {
+                        float cur_sum = 0;
+                        CUTLASS_PRAGMA_UNROLL
+                        for (int i = lr ? 2 : 0; i < size(rP); i += 4) {
+                            hs64_acc<T>(rP, i) = exp2f(
+                                hs64_acc<T>(rP, i) * params.scale_softmax_log2 - new_max[lr]);
+                            hs64_acc<T>(rP, i+1) = exp2f(
+                                hs64_acc<T>(rP, i+1) * params.scale_softmax_log2 - new_max[lr]);
+                            hs64_acc<T>(rPb, i) = (typename T::InputT)hs64_acc<T>(rP, i);
+                            hs64_acc<T>(rPb, i+1) = (typename T::InputT)hs64_acc<T>(rP, i+1);
+                            cur_sum += hs64_acc<T>(rP, i) + hs64_acc<T>(rP, i+1);
+                        }
+                        rL[lr] = rL[lr] * scale_for_old[lr] + cur_sum;
+                    }
+                    save_rP0_to_sP<T>(rPb, sP0, idx_in_warpgroup);
+                }
+                __syncthreads();  // publish sP + sScale0/sM
+
+                // Both WGs: rescale rO rows by the published old-max scale,
+                // then accumulate this block's PV into the own V half.
+                // (The owner's rL was already rescaled inside its softmax;
+                // the non-owner's partial rL needs the same rescale here.)
+                {
+                    Tensor rO_rowcol = make_tensor(
+                        rO.data(), hs64_convert_layout_acc_rowcol<T>(rO.layout()));
+                    const float s0 = sScale0(hs_row0);
+                    const float s1 = sScale0(hs_row1);
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int ni = 0; ni < 16; ++ni) {
+                        rO_rowcol(0, ni) *= s0;
+                        rO_rowcol(1, ni) *= s1;
+                    }
+                    if (!i_own) {
+                        rL[0] *= s0;
+                        rL[1] *= s1;
+                    }
+                }
+                warpgroup_cooperative_pv_gemm_remoteP<T>(
+                    sP0, warpgroup_idx == 0 ? sV_wg0 : sV_wg1, rO, idx_in_warpgroup,
+                    __builtin_ppu_to_uniform_b32(idx_in_warpgroup / 32));
+                __syncthreads();  // retire sK + sP0 (next block may reload)
+            }
+
+            // ---- epilogue: merge per-thread partial rL into full row sums ----
+            // rL is partial over each thread's 4 columns (2 quad lanes x 4
+            // N-warps per WG, and each WG only accumulates its own blocks).
+            // sP0 is retired after the final PV: reuse it as merge scratch
+            // (32 slots x kBlockM floats).
+            {
+                float* merge = reinterpret_cast<float*>(sP0.data());
+                const int slot = warpgroup_idx * 16 + hs_warp_n * 4 + hs_lane4;
+                merge[slot * T::kBlockM + hs_row0] = rL[0];
+                merge[slot * T::kBlockM + hs_row1] = rL[1];
+            }
+            __syncthreads();
+            rL[0] = 0.f;
+            rL[1] = 0.f;
+            {
+                const float* merge = reinterpret_cast<const float*>(sP0.data());
+                CUTLASS_PRAGMA_UNROLL
+                for (int slot = 0; slot < 32; ++slot) {
+                    rL[0] += merge[slot * T::kBlockM + hs_row0];
+                    rL[1] += merge[slot * T::kBlockM + hs_row1];
+                }
+            }
+            // Publish into the wksp layout the deferred-sink epilogue and the
+            // lse store expect: total in WG0's slot, zero in WG1's.
+            if (warpgroup_idx == 0 && hs_lane4 == 0 && hs_warp_n == 0) {
+                sL_reduction_wksp[hs_row0] = rL[0];
+                sL_reduction_wksp[hs_row1] = rL[1];
+                sL_reduction_wksp[hs_row0 + 128] = 0.f;
+                sL_reduction_wksp[hs_row1 + 128] = 0.f;
+            }
+            __syncthreads();
+
+            // Next query's Q copy overlaps the output epilogue (output stages
+            // in the retired single K buffer; sQ is free).
+            const int hs_next_batch = batch_idx + 1;
+            if (hs_next_batch <= end_idx) {
+                launch_q_copy<T>(params, hs_next_batch, m_block_idx, k_head_idx,
+                                 sQ, tidx, warp_idx, barrier_Q);
+            }
+
+            const int num_valid_seq_q = min(
+                params.seqlen_q - m_block_idx * T::BLOCK_SIZE_M, T::BLOCK_SIZE_M);
+            // Empty-row prune + NaN cleanup. The attn_sink case is handled by
+            // store_fused_output's deferred-sink arm (it reads the wksp sums
+            // published above); the no-sink case normalizes with rL here.
+            {
+                const bool row0_empty = (rL[0] == 0.0f || rL[0] != rL[0]);
+                const bool row1_empty = (rL[1] == 0.0f || rL[1] != rL[1]);
+                rL[0] = row0_empty ? 1.0f : rL[0];
+                rL[1] = row1_empty ? 1.0f : rL[1];
+                if (!(params.attn_sink_ptr != nullptr && T::kDeferPrefillSink)) {
+                    Tensor rO_rowcol = make_tensor(
+                        rO.data(), hs64_convert_layout_acc_rowcol<T>(rO.layout()));
+                    CUTLASS_PRAGMA_UNROLL
+                    for (int ni = 0; ni < 16; ++ni) {
+                        if (rO_rowcol(0, ni) != rO_rowcol(0, ni)) rO_rowcol(0, ni) = 0.0f;
+                        if (rO_rowcol(1, ni) != rO_rowcol(1, ni)) rO_rowcol(1, ni) = 0.0f;
+                    }
+                }
+            }
+
+            if constexpr (Hs64HasFusedHooks<T>::value) {
+                T::template store_fused_output<T>(rO, rL, sO_addr, params,
+                    batch_idx, k_head_idx, m_block_idx, num_valid_seq_q,
+                    warpgroup_idx, idx_in_warpgroup);
+            }
+
+            // lse store (fused direct: [b*s_q, 64] layout).
+            {
+                float* softmax_lse_ptr = (float *)params.softmax_lse_ptr
+                    + (batch_idx * params.h + k_head_idx) * params.seqlen_q
+                    + m_block_idx * T::BLOCK_SIZE_M;
+                Tensor gSoftmaxLse = make_tensor(make_gmem_ptr(softmax_lse_ptr),
+                    Layout<Shape<Int<T::BLOCK_SIZE_M>>, Stride<_1>>{});
+                int i = threadIdx.x;
+                if (i < num_valid_seq_q) {
+                    float cur_L = sL_reduction_wksp[i] + sL_reduction_wksp[i + 128];
+                    float sM_val = sM(i);
+                    bool sM_nan = ((__float_as_uint(sM_val) & 0x7FFFFFFFu) > 0x7F800000u);
+                    gSoftmaxLse(i) = (cur_L == 0.0f || cur_L != cur_L || sM_nan)
+                        ? INFINITY : logf(cur_L) + sM_val / (float)M_LOG2E;
+                }
+            }
+        } else {
 
 
         // Each physical copy wave has one prefetch slot. XOR4 uses slot zero for
@@ -7180,6 +7518,7 @@ __forceinline__ __device__ void hs64_attention(
                 // PPU stream serialization orders the following combine launch.
             }
         }
+        }  // V523-S67: non-head-split original mainloop
         if (next_batch_idx <= end_idx)
             __syncthreads();
     }

@@ -60,7 +60,9 @@ static void launch_fused_hs64_wi(
     constexpr size_t bytes = sizeof(typename T::SharedMemoryPlan);
     auto kernel = &fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel<T>;
     C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
-    kernel<<<dim3(1, 1, grid_rows), T::NUM_THREADS, bytes, stream>>>(params);
+    // V523-S67 head split: blockIdx.x selects which kBlockM-slice of the 64
+    // decode heads this CTA owns (1 for every non-probe traits).
+    kernel<<<dim3(T::kHeadSplitCTAs, 1, grid_rows), T::NUM_THREADS, bytes, stream>>>(params);
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 
@@ -133,6 +135,8 @@ static FusedHs64Params<PerTokenScale> make_fused_hs64_decode_params(const Output
 template<int Arch, bool FloatKV, bool PerTokenScale, bool RowUnits = (Arch == 89)>
 struct FusedHs64DirectTraits : FusedHs64Traits<false,
     flashmla::dsa::hs64::Hs64Traits<512, true, Arch, true, true>, true, false, PerTokenScale> {
+    // (original M64 direct traits; the V523-S67 head-split probe below
+    //  re-derives this layer over the 32-head base traits.)
     using Base = FusedHs64Traits<false,
         flashmla::dsa::hs64::Hs64Traits<512, true, Arch, true, true>, true, false, PerTokenScale>;
     using SharedMemoryPlan = typename Base::SharedMemoryPlan;
@@ -145,6 +149,27 @@ struct FusedHs64DirectTraits : FusedHs64Traits<false,
     static constexpr bool kDeferPrefillSink = true;
     static_assert(Base::kPrefillSinkOffset + 64 * sizeof(float) <= offsetof(SharedMemoryPlan, smem_sP));
 };
+// V523-S67 head-split probe: the direct path re-derived over the 32-head
+// base traits. Same hooks and params as the M64 direct layer; only the
+// per-CTA head range (and the serialized single-buffer mainloop selected in
+// hs64_attention) differ. RowUnits stays false: the deployment instance
+// keeps the Narrow cache addressing.
+template<int Arch, bool FloatKV, bool PerTokenScale>
+struct FusedHs64HeadSplitDirectTraits : FusedHs64Traits<false,
+    flashmla::dsa::hs64::Hs64HeadSplitTraits<512, Arch>, true, false, PerTokenScale> {
+    using Base = FusedHs64Traits<false,
+        flashmla::dsa::hs64::Hs64HeadSplitTraits<512, Arch>, true, false, PerTokenScale>;
+    using SharedMemoryPlan = typename Base::SharedMemoryPlan;
+    static_assert(!PerTokenScale || Arch == 89);
+    static constexpr bool kFusedDirectQueries = true;
+    static constexpr bool kUseRowUnits = false;
+    static constexpr bool kV41FloatKV = FloatKV;
+    static constexpr bool kCachePrefillRope = PerTokenScale;
+    static constexpr bool kDeferPrefillSink = true;
+    static_assert(Base::kPrefillSinkOffset + 64 * sizeof(float)
+                  <= offsetof(SharedMemoryPlan, smem_sP));
+};
+
 template<int Arch, bool FloatKV, bool PerTokenScale>
 static void run_fused_hs64_direct_output(const OutputParams<PerTokenScale>& p, int grid_rows) {
     using T = FusedHs64DirectTraits<Arch, FloatKV, PerTokenScale>;
@@ -155,8 +180,10 @@ static void run_fused_hs64_direct_output(const OutputParams<PerTokenScale>& p, i
                 p.num_blocks, p.page_block_size, 528, 8, p.stride_kv_s_kv) &&
             (!p.extra_kv || flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
                 p.extra_num_blocks, p.extra_page_block_size, 288, 4, p.stride_extra_kv_block))) {
-            using Narrow = FusedHs64DirectTraits<Arch, FloatKV, PerTokenScale, false>;
-            launch_fused_hs64_wi<Narrow>(params, grid_rows, p.stream);
+            // V523-S67: the head-split probe replaces the M64 Narrow
+            // instance on the cache-range-legal direct path.
+            using Split = FusedHs64HeadSplitDirectTraits<Arch, FloatKV, PerTokenScale>;
+            launch_fused_hs64_wi<Split>(params, grid_rows, p.stream);
             return;
         }
     }

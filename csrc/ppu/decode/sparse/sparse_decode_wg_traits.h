@@ -467,6 +467,8 @@ struct Hs64Traits : public Hs64BaseTraits<Arch> {
     static constexpr int kHeadDim = HeadDimK;
     static constexpr int kBlockM = 64;
     static constexpr int BLOCK_SIZE_M = kBlockM;
+    // Number of CTAs that split one query's head range (V523-S67 probe).
+    static constexpr int kHeadSplitCTAs = 1;
 
     // Match dense PPU1.5's paired-cube storage; SM80 keeps its native layout.
     // Quantized loaders retain their validated unpaired BF16 staging layout.
@@ -727,6 +729,158 @@ struct Hs64V40Traits : Hs64Traits<512, true, 89, true, false> {
     static constexpr bool kV40FP8 = true;
     static constexpr bool kQuantizedCache = true;
     static constexpr int kBytesPerToken = 576;
+};
+
+// V523-S67 head-split probe traits (skeleton, experimental).
+//
+// One CTA owns kBlockM=32 of the 64 decode heads; the launcher doubles the
+// grid along blockIdx.x (unused by the direct path today) so two CTAs cover
+// one query's head range. This is a register/occupancy probe, NOT a
+// performance kernel: the K pipeline is single-buffered (NUM_K_BUFS=1) and
+// fully serialized, and the even-high pre-staging bank is removed. The K
+// loaders keep the register-relay paths (hs64_store_v41_fp8_tile /
+// hs64_store_v41_fp4_preloaded), which never depended on that bank.
+//   * QK MMA becomes (2,4): 32x64 per step, 256 threads, no N repeats.
+//   * PV stays (2,4) over (32, 256): each WG owns one V half and every
+//     thread carries 2 PV rows == its 2 QK rows, so softmax/rL state stays
+//     per-thread (the M64 2-vs-4 row mismatch machinery is unnecessary).
+//   * kUseQkWeave/kUseEvenHighBank false: no mbarrier weave; each block is
+//     loaded, converted, and consumed between two CTA barriers.
+template<int HeadDimK, int Arch = 89>
+struct Hs64HeadSplitTraits : Hs64Traits<HeadDimK, true, Arch, true, true> {
+    using Base = Hs64Traits<HeadDimK, true, Arch, true, true>;
+    static_assert(HeadDimK == 512 && Arch == 89,
+                  "head-split probe traits are D512 SM89 V41FP8+ExtraFP4 only");
+    using InputT = typename Base::InputT;
+
+    static constexpr int kBlockM = 32;
+    static constexpr int BLOCK_SIZE_M = kBlockM;
+    // 64 heads / kBlockM: the launcher spawns this many CTAs per query.
+    static constexpr int kHeadSplitCTAs = 2;
+
+    static constexpr int kAtomLayoutM = 2;
+    static constexpr int kAtomLayoutN = 4;
+    static constexpr bool kIsCrossCut = true;   // 4 N-warps each own 16 columns
+    static constexpr int kMmaThreads = kAtomLayoutM * kAtomLayoutN * 32;  // 256
+    // PV (2,4) either way for M32; keep the Base value so shared traits
+    // assertions and remoteP's seeded path stay untouched.
+    static constexpr int kPvAtomLayoutM = 2;
+    static constexpr int kPvAtomLayoutN = 4;
+
+    static constexpr int NUM_K_BUFS = 1;
+    static constexpr bool kUseQkWeave = false;
+    static constexpr bool kUseEvenHighBank = false;
+    static constexpr bool kCacheLastQTile = false;
+    static constexpr int kCachedQTile = 0;
+    static constexpr bool kCachePrevQTile = false;
+    static constexpr int kCachedPrevQTile = 0;
+    static constexpr bool kCacheFirstHighQTile = false;
+    static constexpr int kCachedFirstHighQTile = 0;
+    static constexpr bool kCacheD576MiddleQTiles = false;
+
+    using TiledMma = TiledMMA<
+        typename Base::MMA_Atom_Arch,
+        Layout<Shape<Int<kAtomLayoutM>, Int<kAtomLayoutN>, _1>>,
+        Tile<Int<16 * kAtomLayoutM>, Int<16 * kAtomLayoutN>, _16>>;
+    using TiledMmaPV = TiledMMA<
+        typename Base::MMA_Atom_Arch,
+        Layout<Shape<Int<kPvAtomLayoutM>, Int<kPvAtomLayoutN>, _1>>,
+        Tile<Int<16 * kPvAtomLayoutM>, Int<16 * kPvAtomLayoutN>, _16>>;
+
+    // Q read atom over the 32-row sQ (non-paired family; same descriptor
+    // parameters as Base except the row count).
+#if ACOMPUTE_VERSION >= 10500
+    using SmemCopyOpQ = PPU_TSM_LD_SWZL<InputT, kBlockM, Base::kBlockKSmem, false, false, 1>;
+#else
+    using SmemCopyOpQ = PPU_TSM_LD_SWZL<typename Base::InputT, kBlockM, Base::kBlockKSmem, false, false, 1>;
+#endif
+    using SmemCopyAtomQ = Copy_Atom<SmemCopyOpQ, typename Base::InputT>;
+    // sP read atom for the PV A-operand over a (32, 64) P tile.
+    using SmemCopyAtomP = Copy_Atom<
+        PPU_TSM_LD_SWZL<typename Base::InputT, kBlockM, kBlockN, false, false, 1>,
+        typename Base::InputT>;
+
+    // M32 P layout (swizzle identical to Base's; only the row count shrinks).
+    using SmemLayoutAtomP0 = decltype(
+        composition(Swizzle<3, 3, 3>{},
+        Layout<Shape<Int<kBlockM>, Int<Base::kBlockN>>,
+                        Stride<Int<Base::kBlockN>, _1>>{}));
+    using SmemLayoutP0 = decltype(tile_to_shape(
+        SmemLayoutAtomP0{},
+        Shape<Int<kBlockM>, Int<Base::kBlockN>>{}));
+
+    // M32 output layouts.
+    using SmemLayoutAtomO = decltype(
+        composition(Swizzle<3, 3, 3>{},
+                    Layout<Shape<Int<8>, Int<Base::kBlockKSmem>>,
+                           Stride<Int<Base::kBlockKSmem>, _1>>{}));
+    using SmemLayoutO = decltype(tile_to_shape(
+        SmemLayoutAtomO{},
+        Shape<Int<kBlockM>, Int<Base::kHeadDimV>>{}));
+    using SmemLayoutO_Half = decltype(tile_to_shape(
+        SmemLayoutAtomO{},
+        Shape<Int<kBlockM>, Int<Base::kHeadDimV / 2>>{}));
+    struct SharedMemoryOutPut {
+        static constexpr int kOutBufElems = cosize_v<SmemLayoutO>;  // 32x512 floats
+        cute::array_aligned<float, kOutBufElems> smem_out;
+    };
+
+    // M32 Q global-memory copy (register-relay copies address sQ rows
+    // directly, so the AIU tile shrinks with kBlockM).
+    static constexpr int kQRowsPerLoad = kBlockM;
+    static constexpr int kQBarrierThreads = 32 * (kBlockM / kQRowsPerLoad);
+    static constexpr int bits_per_aiu_Q = kQRowsPerLoad * Base::kBlockKSmem * sizeof(typename Base::InputT) * 8;
+    using Gmem_copy_struct_Q = PPU_AIU_LOAD<cute::C<bits_per_aiu_Q>, typename Base::InputT, false, kQRowsPerLoad, Base::kBlockKSmem>;
+    using GmemTiledCopyQ = decltype(
+        make_tiled_copy(Copy_Atom<Gmem_copy_struct_Q, typename Base::InputT>{},
+                    Layout<Shape <_1,_1>,
+                           Stride<_1,_1>>{},
+                    Layout<Shape<Int<kQRowsPerLoad>, Int<Base::kBlockKSmem>>>{}));
+
+    // M32 Q layout.
+    using SmemLayoutQ = decltype(tile_to_shape(
+        typename Base::SmemLayoutAtom{},
+        Shape<Int<kBlockM>, Int<HeadDimK>>{}));
+    // Single-buffered K layout.
+    using SmemLayoutK = decltype(tile_to_shape(
+        typename Base::SmemLayoutAtom{},
+        Shape<Int<Base::kBlockN>, Int<HeadDimK>, Int<NUM_K_BUFS>>{}));
+    using SmemLayoutAtomK_Direct = typename Base::SmemLayoutAtomK_Direct;
+    using SmemLayoutKDirect = decltype(tile_to_shape(
+        SmemLayoutAtomK_Direct{},
+        Shape<Int<Base::kBlockN>, Int<HeadDimK>, Int<NUM_K_BUFS>>{}));
+    using SmemLayoutAtomV = typename Base::SmemLayoutAtomV;
+    using SmemLayoutVDirect = decltype(tile_to_shape(
+        SmemLayoutAtomV{},
+        Shape<Int<Base::kBlockN>, Int<Base::kHeadDimV>>{}));
+    using SmemLayoutVtDirect = decltype(composition(
+        SmemLayoutVDirect{},
+        make_layout(Shape<Int<Base::kHeadDimV>, Int<Base::kBlockN>>{}, GenRowMajor{})));
+
+    // Head-split shared-memory plan: sQ(32x512) + single-buffer sK(64x512)
+    // + small state + two sP halves. No even-high bank (register-relay
+    // loads never stage through it), no second K buffer.
+    struct SharedMemoryPlan {
+        cute::array_aligned<InputT, cosize_v<SmemLayoutQ>> smem_sQ;
+        cute::array_aligned<InputT, cosize_v<SmemLayoutK>> smem_sK;
+        cute::array_aligned<float, kBlockM>     smem_sM;
+        cute::array_aligned<float, kBlockM + 128> sL_reduction_wksp;  // max index = my_row + 8 + 128
+        cute::array_aligned<float, kBlockM>     smem_sScale0;
+        cute::array_aligned<float, kBlockM>     smem_sScale1;
+        // (2,4) cross-cut: 2 WGs x 4 N-warps partial max staging.
+        cute::array_aligned<float, 8 * kBlockM> smem_cross_n_reduction;
+        static constexpr size_t kSPElems = size_t{2} * kBlockM * Base::kBlockN;
+        static constexpr size_t kSPAlign = size_t{kBlockM} * Base::kBlockN * sizeof(InputT);
+        cute::array_aligned<InputT, kSPElems, kSPAlign> smem_sP;
+        cute::array_aligned<unsigned int, 4 * Base::kValidWords> smem_valid_indices;
+        static constexpr int kNumKBarriers = 2;
+        __mbarrier_t barrier_Q;
+        __mbarrier_t barriers_K0[kNumKBarriers];
+        __mbarrier_t barriers_K1[kNumKBarriers];
+        // Kept (1 element) so shared offsetof assertions that mention the
+        // member stay well-formed; the head-split pipeline never uses it.
+        cute::array_aligned<InputT, 1> smem_even_high;
+    };
 };
 
 // Each CTA owns one M64 head tile, without split-KV. Query grouping is

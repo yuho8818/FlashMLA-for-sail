@@ -129,25 +129,34 @@ struct FusedHs64Traits : Base {
     static constexpr size_t kNormEnd = kNormOffset + 64 * sizeof(float);
     static constexpr size_t kPrefillRopeOffset = kNormEnd;
     static constexpr size_t kPrefillSinkOffset = kPrefillRopeOffset + 128 * sizeof(float);
-    static_assert(sizeof(SharedMemoryPlan) == 262144);
+    // V523-S67 head-split (kBlockM=32) uses its own compact plan; every offset
+    // assertion below keeps its exact M64 value on the M64 paths.
+    static constexpr bool kHsM64 = Base::kBlockM == 64;
+    static_assert(kHsM64 || Base::kBlockM == 32);
+    static_assert(kHsM64 ? sizeof(SharedMemoryPlan) == 262144
+                         : sizeof(SharedMemoryPlan) <= 131072);
     static_assert(!Base::kParkQ5Fragment || offsetof(SharedMemoryPlan, barriers_K1)
         + sizeof(((SharedMemoryPlan*)nullptr)->barriers_K1) <= kNormScratchOffset);
     static_assert(kNormEnd <= offsetof(SharedMemoryPlan, smem_sP));
     static_assert(!Base::kIsPrefill || kPrefillSinkOffset + 64 * sizeof(float)
                   <= offsetof(SharedMemoryPlan, smem_sP));
     static_assert(offsetof(SharedMemoryPlan, smem_sQ) == 0);
-    static_assert(offsetof(SharedMemoryPlan, smem_sK) == 65536);
+    static_assert(offsetof(SharedMemoryPlan, smem_sK) ==
+                  (kHsM64 ? 65536
+                          : cosize_v<typename Base::SmemLayoutQ> * sizeof(typename Base::InputT)));
     static_assert(!Base::kIsPrefill || offsetof(SharedMemoryPlan, smem_valid_indices) ==
         (Base::kParkQ5Fragment ? 199168 : 221184));
-    static_assert(offsetof(SharedMemoryPlan, smem_sP) == 204800);
-    static_assert(offsetof(SharedMemoryPlan, smem_even_high) == 229376);
-    static_assert(cosize_v<SmemLayoutO_Half64x256> * sizeof(float) == 65536);
-    static_assert(Base::kBlockM == 64 && Base::kBlockN == 64 && Base::NUM_THREADS == 512);
+    static_assert(!kHsM64 || offsetof(SharedMemoryPlan, smem_sP) == 204800);
+    static_assert(kHsM64 ? offsetof(SharedMemoryPlan, smem_even_high) == 229376
+                         : offsetof(SharedMemoryPlan, smem_sP) >= kNormEnd);
+    static_assert(kHsM64 ? cosize_v<SmemLayoutO_Half64x256> * sizeof(float) == 65536
+                         : cosize_v<SmemLayoutO_Half64x256> * sizeof(float) == 32768);
+    static_assert((kHsM64 || Base::kBlockM == 32) && Base::kBlockN == 64 && Base::NUM_THREADS == 512);
     static_assert(Base::kUsePairedCubes == (Base::kIsPrefill && Base::kArch == 89) && Base::kUsePv2x4);
 
     static __forceinline__ __device__ int q_offset(int row, int dim) {
         if constexpr (Base::kUsePairedCubes) return paired_q_offset<64>(row, dim);
-        else return native_offset<64>(row, dim);
+        else return native_offset<Base::kBlockM>(row, dim);
     }
 
     static __forceinline__ __device__ float* prefill_rope_slot(int batch_idx) {
@@ -204,7 +213,7 @@ struct FusedHs64Traits : Base {
 
     template<typename T, typename TensorQ>
     static __forceinline__ __device__ void load_fused_q(
-        const Flash_fwd_mla_params& params, int batch_idx, int, int,
+        const Flash_fwd_mla_params& params, int batch_idx, int m_block_idx, int,
         TensorQ& sQ, int tidx, int, __mbarrier_t* barrier_Q) {
         extern __shared__ char wksp_buf[];
         const auto& fused = static_cast<const FusedParams&>(params);
@@ -216,6 +225,20 @@ struct FusedHs64Traits : Base {
             + int64_t(batch_idx) * fused.stride_q_s_q;
         auto* dst = cute::raw_pointer_cast(sQ.data());
         if constexpr (!Base::kIsPrefill) {
+            if constexpr (Base::kHeadSplitCTAs > 1) {
+                // V523-S67 head split: this CTA loads only its kBlockM heads.
+                // gmem keeps the global [64 heads][512 dims] layout; sQ rows
+                // are CTA-local.
+                const int head_base = m_block_idx * Base::kBlockM;
+                #pragma unroll
+                for (int chunk = tidx; chunk < Base::kBlockM * 64; chunk += Base::NUM_THREADS) {
+                    const int head = head_base + chunk % Base::kBlockM;
+                    const int dim = (chunk / Base::kBlockM) * 8;
+                    PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                        *reinterpret_cast<const cute::uint128_t*>(src + (dim / 16) * (64 * 16) + head * 16 + dim % 16),
+                        *reinterpret_cast<cute::uint128_t*>(dst + q_offset(chunk % Base::kBlockM, dim)));
+                }
+            } else {
             // The packed decode launcher checks alignment for every token.
             // Its unpaired Q tile uses the native swizzle of the FP8 decoder.
             const int head_pair = (tidx / 2) % 64;
@@ -229,6 +252,7 @@ struct FusedHs64Traits : Base {
                 PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
                     *reinterpret_cast<const cute::uint128_t*>(src + (dim / 16) * (64 * 16) + head * 16 + dim % 16),
                     *reinterpret_cast<cute::uint128_t*>(dst + q_offset(head, dim)));
+            }
             }
             prefetch_prefill_rope<T>(fused, batch_idx, tidx);
             cutlass::arch::cpasync_barrier_arrive_noinc(barrier_Q);
@@ -331,13 +355,16 @@ struct FusedHs64Traits : Base {
         auto* partials = reinterpret_cast<float*>(wksp_buf + kNormScratchOffset);
         auto* norm = reinterpret_cast<float*>(wksp_buf + kNormOffset);
         auto* dst = cute::raw_pointer_cast(sQ.data());
-        const int row = tidx % 64;
-        const int part = tidx / 64;
+        // V523-S67 head split: threads cover kBlockM rows (parts widen).
+        const int row = tidx % Base::kBlockM;
+        const int part = tidx / Base::kBlockM;
+        constexpr int kQParts = Base::NUM_THREADS / Base::kBlockM;  // 8 (M64) / 16 (M32)
         const float* rope = q_rope<T>(fused, batch_idx);
         if constexpr (!Norm && (flashmla::dsa::hs64::kHs64PrefillGroupedQueries<T> ||
                                 kFusedPackedFp4 || (Base::kIsPrefill && Base::kArch == 80) ||
                                 (PerTokenScale && T::kFusedDirectQueries))) {
             // Split the 64 RoPE dimensions across both warpgroups.
+            if (part < 8) {
             const int dim = 448 + part * 8;
             auto* chunk = reinterpret_cast<uint4*>(dst + q_offset(row, dim));
             const uint4 raw = *chunk;
@@ -352,6 +379,7 @@ struct FusedHs64Traits : Base {
                 packed[j + 1] = typename T::InputT(x.y);
             }
             *chunk = *reinterpret_cast<const uint4*>(packed);
+            }
             // Direct queries publish both warpgroups' rotated Q before MMA.
             if constexpr (T::kFusedDirectQueries) __syncthreads();
             return;
@@ -371,14 +399,14 @@ struct FusedHs64Traits : Base {
                     return first + slice * (64 * 64);
                 }
             } else {
-                return q_offset(row, (part + slice * 8) * 16 + half * 8);
+                return q_offset(row, (part + slice * kQParts) * kRmsChunk + half * 8);
             }
         };
         float sum = 0.0f;
         float odd_sum = 0.0f;
         #pragma unroll
-        for(int k = 0; k < 64 / kRmsChunk; ++k) {
-            const int dim = (part + k * 8) * kRmsChunk;
+        for(int k = 0; k < 512 / (kRmsChunk * kQParts); ++k) {
+            const int dim = (part + k * kQParts) * kRmsChunk;
             alignas(16) typename T::InputT elements[kRmsChunk];
             #pragma unroll
             for(int half = 0; half < kRmsChunk / 8; ++half) {
@@ -487,7 +515,9 @@ struct FusedHs64Traits : Base {
         const bool int8_output = output_format == OutputFormat::INT8;
         Tensor rowcol = make_tensor(rO.data(),
             flashmla::dsa::hs64::hs64_convert_layout_acc_rowcol<T>(rO.layout()));
-        static_assert(decltype(size<0>(rowcol))::value == 4);
+        // M64 PV carries 4 rows/thread; M32 head-split carries 2.
+        constexpr int kPvRows = Base::kBlockM == 32 ? 2 : 4;
+        static_assert(decltype(size<0>(rowcol))::value == kPvRows);
         static_assert(decltype(size<1>(rowcol))::value == 16);
         const bool deferred_sink = T::kDeferPrefillSink &&
             ((Base::kIsPrefill && Base::kArch == 89) || T::kAlignedQWithSink ||
@@ -499,7 +529,7 @@ struct FusedHs64Traits : Base {
         if (!deferred_sink &&
             (!kSinkNormalizedInCaller || params.attn_sink_ptr == nullptr)) {
             #pragma unroll
-            for(int mi = 0; mi < 4; ++mi) {
+            for(int mi = 0; mi < kPvRows; ++mi) {
                 #pragma unroll
                 for(int ni = 0; ni < 16; ++ni) rowcol(mi, ni) /= rNorm[mi];
             }
@@ -508,24 +538,28 @@ struct FusedHs64Traits : Base {
         auto copy_c = make_tiled_copy_C(typename T::SmemCopyAtomOaccum{}, mma);
         auto thr = copy_c.get_slice(idx_in_warpgroup);
         Tensor src = thr.retile_S(rO);
+        // V523-S67 head split: item covers this CTA's kBlockM heads only;
+        // gmem addressing uses the global head (m_block offset).
         const int item = kFusedPackedFp4 ? idx_in_warpgroup : threadIdx.x;
-        const int head = item % 64;
+        const int local_head = item % Base::kBlockM;
+        const int head = m_block_idx * Base::kBlockM + local_head;
+        const int vtile = item / Base::kBlockM;
         const float* rope = q_rope<T>(fused, batch_idx);
         extern __shared__ char wksp_buf[];
         auto& plan = *reinterpret_cast<SharedMemoryPlan*>(wksp_buf);
         auto* sink_scales = reinterpret_cast<float*>(wksp_buf + kNormOffset);
         if constexpr (T::kDeferPrefillSink) {
             static_assert(!Norm && WideOutput);
-            if (deferred_sink && item < 64) {
+            if (deferred_sink && item < Base::kBlockM) {
                 // The prolog to the output epilogue published both WG sums.
-                const float sum = plan.sL_reduction_wksp[head] + plan.sL_reduction_wksp[head + 128];
+                const float sum = plan.sL_reduction_wksp[local_head] + plan.sL_reduction_wksp[local_head + 128];
                 float denominator = sum;
                 if (params.attn_sink_ptr != nullptr) {
                     const auto* sink_logits = reinterpret_cast<const float*>(wksp_buf + kPrefillSinkOffset);
                     const float sink = sink_logits[head];
-                    denominator += expf(sink - plan.smem_sM[head] * (float)M_LN2);
+                    denominator += expf(sink - plan.smem_sM[local_head] * (float)M_LN2);
                 }
-                sink_scales[head] = sum == 0.0f || sum != sum ? __uint_as_float(0x7fc00000u)
+                sink_scales[local_head] = sum == 0.0f || sum != sum ? __uint_as_float(0x7fc00000u)
                     : __fdividef(1.0f, denominator);
             }
         }
@@ -614,16 +648,29 @@ struct FusedHs64Traits : Base {
             }
         };
         // Wide staging retires all 64 accumulator slots before either scan.
+        // V523-S67 head split (kBlockM=32) disables the rO-register caching:
+        // its 2 PV rows cache only 16 values per half, so re-read the staged
+        // half instead (skeleton; performance is not a probe criterion).
         constexpr bool kCacheProcessedOutput = PerTokenScale && WideOutput && !Norm &&
-            !kFusedPackedFp4;
+            !kFusedPackedFp4 && Base::kBlockM == 64;
         constexpr bool kCacheOutputInverse = PerTokenScale && !Norm &&
-            ((Base::kIsPrefill && T::kPersistentPrefillQueries) || T::kFusedDirectQueries);
+            ((Base::kIsPrefill && T::kPersistentPrefillQueries) || T::kFusedDirectQueries) &&
+            Base::kBlockM == 64;
         static_assert(!kCacheOutputInverse || WideOutput);
         float output_scale_inv;
         int output_cache_half = 0;
         auto quantize_half = [&](const auto& half, int tile_begin, auto scan_only) {
-            if(item < 64 * 8 && head < num_valid_seq_q) {
-                const int tile = item / 64 + tile_begin;
+            // M64: 512 items = 64 heads x 8 tiles per pass (two passes).
+            // M32 head split: 512 items = 32 heads x 16 tiles; each pass
+            // handles the 8 tiles of one staged V half.
+            if constexpr (Base::kBlockM == 32) {
+                if (vtile < tile_begin || vtile >= tile_begin + 8) return;
+                if (local_head >= num_valid_seq_q) return;
+            } else {
+                if (!(item < 64 * 8 && head < num_valid_seq_q)) return;
+            }
+            {
+                const int tile = Base::kBlockM == 32 ? vtile : item / 64 + tile_begin;
                 alignas(16) float values[32];
                 constexpr bool kZeroNanAtPack = (T::kSinglePrefillPair || T::kMidQSaturatingPack)
                     && T::kDeferPrefillSink && Base::kIsPrefill && Base::kArch == 80
@@ -639,7 +686,7 @@ struct FusedHs64Traits : Base {
                         constexpr bool kReuseTileOffset = T::kCacheRms ||
                             (T::kCachePrefillRope && !kFusedPackedFp4) || T::kVectorPrefillOutput;
                         const int tile_offset = kReuseTileOffset
-                            ? int(half.layout()(make_coord(head, col))) : 0;
+                            ? int(half.layout()(make_coord(local_head, col))) : 0;
                         if constexpr (kVectorOutputLayout) {
                             static_assert(kReuseTileOffset);
                             #pragma unroll
@@ -660,7 +707,7 @@ struct FusedHs64Traits : Base {
                                     // The column increment changes no source bits of Swizzle<3,3,3>.
                                     chunk = cute::raw_pointer_cast(half.data()) + (tile_offset ^ i);
                                 } else {
-                                    chunk = &half(head, col + i);
+                                    chunk = &half(local_head, col + i);
                                 }
                                 *reinterpret_cast<float4*>(values + i) =
                                     *reinterpret_cast<const float4*>(chunk);
@@ -668,11 +715,11 @@ struct FusedHs64Traits : Base {
                         }
                     } else {
                         #pragma unroll
-                        for(int i = 0; i < 32; ++i) values[i] = half(head, (tile & 7) * 32 + i);
+                        for(int i = 0; i < 32; ++i) values[i] = half(local_head, (tile & 7) * 32 + i);
                     }
                     if constexpr (T::kDeferPrefillSink) {
                         if (deferred_sink) {
-                            const float factor = sink_scales[head];
+                            const float factor = sink_scales[local_head];
                             if (zero_nan_at_pack) {
                                 #pragma unroll
                                 for (int i = 0; i < 32; ++i) values[i] *= factor;
@@ -843,6 +890,31 @@ struct FusedHs64Traits : Base {
             return 0.0f;
         };
         auto publish_group_scales = [&](float amax) {
+            if constexpr (Base::kBlockM == 32) {
+                // V523-S67 head split: 512 threads = 32 heads x 16 single-tile
+                // items; this CTA owns groups [m_block*4, m_block*4+4). Eight
+                // adjacent lanes are one group's eight heads at one tile, so
+                // the M64 lane reduction applies unchanged; the CTA then
+                // combines each group's 16 tile partials through the scratch.
+                #pragma unroll
+                for (int offset = 4; offset >= 1; offset /= 2) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffff, amax, offset, 8));
+                }
+                if ((threadIdx.x & 7) == 0) group_partials[vtile * 4 + local_head / 8] = amax;
+                __syncthreads();
+                if (threadIdx.x < 4) {
+                    const int group = m_block_idx * 4 + threadIdx.x;
+                    float group_amax = 1e-4f;
+                    #pragma unroll
+                    for (int t = 0; t < 16; ++t) {
+                        group_amax = fmaxf(group_amax, group_partials[t * 4 + threadIdx.x]);
+                    }
+                    const float scale = output::quant_scale(group_amax, output_format);
+                    group_scales[group] = scale;
+                }
+                __syncthreads();
+                return;
+            }
             // Eight adjacent lanes cover eight heads at the same V tile. Each
             // thread first combines both of its tiles, then the CTA combines
             // the eight tile-pair partials for each 4096-element WV group.
