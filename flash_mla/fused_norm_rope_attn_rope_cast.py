@@ -27,6 +27,7 @@ def prefill(
     attn_sink: Optional[torch.Tensor] = None,
     topk_length: Optional[torch.Tensor] = None,
     fp8_compute: bool = False,
+    debug_dump: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     A fused kernel for Q Norm + Q RoPE + Core Attn (sparse attention) + O RoPE + O cast to FP8, for DeepSeek-V4.1
@@ -67,6 +68,10 @@ def prefill(
             E4M3 after RoPE; the BF16 kv workspace is quantized to E4M3 inside
             the call, the same deployment cost flash_mla_sparse_quantized_fwd
             pays).  H64 with per-token FP32 scales only; off by default.
+        debug_dump: optional uint8 cuda tensor (>= 105216 bytes), V523-S66
+            diagnostic.  Only honored with fp8_compute=True: the kernel copies
+            q_token 0's staged Q/K/P tiles and softmax scalars into it (raw
+            smem byte order).  Off by default; no effect when None.
 
     Returns:
         - out_fp8: [s_q, n_wv_group, wv_group_size * d_v], fp8_e4m3, quantized attention result (wv_group_size = h_q / n_wv_group)
@@ -81,7 +86,7 @@ def prefill(
         enable_q_norm, rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache,
 
         n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0,
-        fp8_compute,
+        fp8_compute, debug_dump,
     )
     out_fp8, out_sf, max_logits, lse = results
     return out_fp8, out_sf, max_logits, lse

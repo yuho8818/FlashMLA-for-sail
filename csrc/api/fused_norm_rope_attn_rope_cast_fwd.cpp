@@ -419,12 +419,26 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(
     double rms_norm_eps, const at::Tensor& token_positions, bool is_rope_neox_style,
     int64_t rope_dim, const at::Tensor& cos_sin_cache, int64_t n_wv_group,
     int64_t num_per_channels, bool use_tma_aligned_col_major_sf,
-    bool round_sf, bool use_packed_ue8m0, bool fp8_compute) {
+    bool round_sf, bool use_packed_ue8m0, bool fp8_compute,
+    const std::optional<at::Tensor>& debug_dump) {
     KU_CHECK_DEVICE(q);
     at::cuda::CUDAGuard guard(q.device());
     auto p = make_fused_params(q, sm_scale, d_v, attn_sink, topk_length, enable_q_norm,
         rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache,
         n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0);
+    // V523-S66 diagnostic: opt-in dump buffer for the FP8 prefill kernel.
+    // Layout (bytes): [0, 32768) staged Q; [32768, 98304) both K stages;
+    // [98304, 102400) last tile's staged P; [102400, 102400+2816) softmax
+    // scalars (sPmax, sRunMax, sRunSum, sPsum, sScale).  Only q_token 0 is
+    // captured; everything is in raw smem byte order.
+    if (debug_dump.has_value()) {
+        TORCH_CHECK(fp8_compute, "debug_dump is only honored on the fp8_compute prefill arm");
+        TORCH_CHECK(debug_dump->scalar_type() == torch::kUInt8
+                        && debug_dump->device() == q.device()
+                        && debug_dump->numel() >= 105216,
+                    "debug_dump must be a uint8 cuda tensor with at least 105216 bytes");
+        p.debug_dump = debug_dump->data_ptr();
+    }
     KU_CHECK_NDIM(kv, 3);
     KU_CHECK_NDIM(indices, 3);
     KU_CHECK_DEVICE(kv);

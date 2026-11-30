@@ -46,6 +46,11 @@ struct Params {
     // is the single switch between the two measurement arms; default false so
     // existing callers keep the BF16 path bit-for-bit.
     bool fp8_compute = false;
+    // V523-S66 diagnostic (explicit opt-in via the python API's debug_dump):
+    // when non-null, the FP8 prefill kernel copies q_token 0's staged Q/K/P
+    // tiles and softmax scalars to this buffer in raw smem byte order.  Null
+    // for every normal call; ignored by every kernel except the FP8 prefill.
+    void* debug_dump = nullptr;
     hggcStream_t stream;
 };
 
