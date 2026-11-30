@@ -6161,6 +6161,9 @@ __forceinline__ __device__ void hs64_attention(
             auto sV_local_hs = make_tensor(sK.data(), (typename T::SmemLayoutVDirect){});
             Tensor sV_wg0 = get_half_V<T, 0>(sV_local_hs);
             Tensor sV_wg1 = get_half_V<T, 1>(sV_local_hs);
+            // Rank-2 view of the single K buffer: the QK gemm and the loader
+            // take per-buffer tensors (the M64 path passes sK(_,_,buf)).
+            Tensor sK_hs = sK(_, _, _0{});
 
             // Per-thread QK rows (== PV rows for M32: the 2-vs-4 row mismatch
             // machinery of M64 is unnecessary here).
@@ -6178,7 +6181,7 @@ __forceinline__ __device__ void hs64_attention(
                 if (i_own) {
                     prefetch_tok_hs(block_idx, hs_pre_tok, batch_idx);
                     load_K_tiles_bf16<0, 8, ALLOW_EXTRA, T, /*DO_PREFETCH=*/false>(
-                        params, sK, batch_idx, block_idx, seqlen_k,
+                        params, sK_hs, batch_idx, block_idx, seqlen_k,
                         &barriers_K0[0], idx_in_warpgroup, ori_block_max,
                         smem_valid_indices, 2 * warpgroup_idx, hs_pre_tok,
                         block_idx, end_block_idx, extra_seqlen_k);
@@ -6192,17 +6195,17 @@ __forceinline__ __device__ void hs64_attention(
                     // WG1 high->low (the weave's phase order).
                     if (wg0_owns) {
                         warpgroup_cooperative_qkt_gemm<T, 5>(
-                            sQ, sK, sK, rP, rQd0, rQd1, rQd2, rQd3,
+                            sQ, sK_hs, sK_hs, rP, rQd0, rQd1, rQd2, rQd3,
                             barriers_K0, cur_phase_K0, idx_in_warpgroup);
                         warpgroup_cooperative_qkt_gemm<T, 6>(
-                            sQ, sK, sK, rP, rQd0, rQd1, rQd2, rQd3,
+                            sQ, sK_hs, sK_hs, rP, rQd0, rQd1, rQd2, rQd3,
                             barriers_K0, cur_phase_K0, idx_in_warpgroup);
                     } else {
                         warpgroup_cooperative_qkt_gemm<T, 6>(
-                            sQ, sK, sK, rP, rQd0, rQd1, rQd2, rQd3,
+                            sQ, sK_hs, sK_hs, rP, rQd0, rQd1, rQd2, rQd3,
                             barriers_K0, cur_phase_K0, idx_in_warpgroup);
                         warpgroup_cooperative_qkt_gemm<T, 5>(
-                            sQ, sK, sK, rP, rQd0, rQd1, rQd2, rQd3,
+                            sQ, sK_hs, sK_hs, rP, rQd0, rQd1, rQd2, rQd3,
                             barriers_K0, cur_phase_K0, idx_in_warpgroup);
                     }
 
@@ -6322,7 +6325,7 @@ __forceinline__ __device__ void hs64_attention(
             // sP0 is retired after the final PV: reuse it as merge scratch
             // (32 slots x kBlockM floats).
             {
-                float* merge = reinterpret_cast<float*>(sP0.data());
+                float* merge = reinterpret_cast<float*>(cute::raw_pointer_cast(sP0.data()));
                 const int slot = warpgroup_idx * 16 + hs_warp_n * 4 + hs_lane4;
                 merge[slot * T::kBlockM + hs_row0] = rL[0];
                 merge[slot * T::kBlockM + hs_row1] = rL[1];
@@ -6331,7 +6334,7 @@ __forceinline__ __device__ void hs64_attention(
             rL[0] = 0.f;
             rL[1] = 0.f;
             {
-                const float* merge = reinterpret_cast<const float*>(sP0.data());
+                const float* merge = reinterpret_cast<const float*>(cute::raw_pointer_cast(sP0.data()));
                 CUTLASS_PRAGMA_UNROLL
                 for (int slot = 0; slot < 32; ++slot) {
                     rL[0] += merge[slot * T::kBlockM + hs_row0];
