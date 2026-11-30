@@ -7125,7 +7125,16 @@ __forceinline__ __device__ void hs64_attention(
                 const float s70_scale_inv = T::template store_fused_output_qbd<T, 0>(
                     rO, T::kUsePv2x4 ? rL_pv : rL, sO_addr, params, batch_idx,
                     num_valid_seq_q, warpgroup_idx, idx_in_warpgroup);
-                if (next_batch_idx <= end_idx) {
+                // [V523-S70] Stagger the two warpgroups: WG0 gathers the next
+                // query's even block while WG1 drains its quantize stores,
+                // then WG0 drains while WG1 gathers the odd block. The V4.1
+                // gather is register-relayed (in-thread blocking), so without
+                // the stagger both warpgroups stall on their __ldg together
+                // and the wait merely moves; with it, one warpgroup's memory
+                // wait coexists with the other's compute -- the joint
+                // distribution the probe set out to change.
+                auto s70_issue_next = [&]() {
+                    if (next_batch_idx > end_idx) return;
                     // Mirror the query-top derivation for the next row
                     // (direct starts every query at block 0).
                     int s70_next_seqlen = params.topk;
@@ -7174,10 +7183,12 @@ __forceinline__ __device__ void hs64_attention(
                             s70_staged_next = true;
                         }
                     }
-                }
+                };
+                if (warpgroup_idx == 0) s70_issue_next();
                 T::template store_fused_output_qbd<T, 1>(
                     rO, nullptr, sO_addr, params, batch_idx,
                     num_valid_seq_q, warpgroup_idx, idx_in_warpgroup, s70_scale_inv);
+                if (warpgroup_idx != 0) s70_issue_next();
             } else {
                 store_o<T, true>(rO, gO, T::kUsePv2x4 ? rL_pv : rL,
                                  sO_addr, params, batch_idx, k_head_idx,

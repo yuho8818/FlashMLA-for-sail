@@ -1254,8 +1254,16 @@ struct FusedHs64Traits : Base {
                 quantize_half(reinterpret_cast<const float*>(sO_addr), pass * 8, std::false_type{});
             }
             flush_group_scales();
-            // The next attention iteration may reuse P for score tiles.
-            __syncthreads();
+            // [V523-S70] Per-warpgroup rendezvous instead of the CTA-wide
+            // barrier: the next writer of this region is the next query's
+            // own prescan, which sits behind the loop-tail and prolog CTA
+            // barriers anyway. Releasing each warpgroup independently lets
+            // the caller stagger the two warpgroups' next-query gathers
+            // against each other's quantize drains (the packed path uses the
+            // same per-WG epilogue rendezvous). IDs 8/9 were last used by the
+            // pre-store cross-N reduction, which the :6875 CTA barrier
+            // already retired.
+            __ppu_barrier_sync(8 + warpgroup_idx, T::NUM_THREADS / 2, 15u);
             return 0.0f;
         }
     }
