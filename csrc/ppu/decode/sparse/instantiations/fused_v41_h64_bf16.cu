@@ -24,6 +24,11 @@ namespace flashmla::dsa::hs64 {
 
 // Only full extra-tile transitions in the complete-query H64 packed kernel.
 template<bool FloatKV>
+inline constexpr bool kHs64Wg1DirectPeerMax<
+    fused_norm_rope_attn_rope_cast_fwd::core_attn::FusedHs64PackedTraits<
+        false, true, 128, Hs64Worklist::Single, 89, FloatKV, false>> = true;
+
+template<bool FloatKV>
 inline constexpr bool kSplitEvenFp4<Hs64PackedExtraStep<
     fused_norm_rope_attn_rope_cast_fwd::core_attn::FusedHs64PackedTraits<
         false, true, 128, Hs64Worklist::Single, 89, FloatKV, false>>> = true;

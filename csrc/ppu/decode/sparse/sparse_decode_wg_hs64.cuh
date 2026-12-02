@@ -283,6 +283,9 @@ inline constexpr bool kHs64DirectPeerMax = kSplitEvenFp4<T> ||
     ((kHs64PrefillGroupedQueries<T> && !T::kMultiPrefillHeadTiles) ||
      (!Hs64HasFusedHooks<T>::value && !T::kIsPrefill && T::kArch == 89 && T::kHeadDim == 576));
 
+template <typename T>
+inline constexpr bool kHs64Wg1DirectPeerMax = kHs64DirectPeerMax<T>;
+
 // Shared max/scale/P publication needs TSM ordering and the full rendezvous.
 // D576 scopes these exchanges independently of pending VMEM operations;
 // K completion, buffer-reader drains, and global-output barriers remain explicit.
@@ -2219,7 +2222,7 @@ __forceinline__ __device__ void wg1_bunch_0_pre_crosscut_finish(
     int warp_n_idx = (idx_in_warpgroup / 32) / T::kAtomLayoutM;
     int row_idx0 = get_AorC_row_idx<T::kAtomLayoutM>(0, idx_in_warpgroup);
     float partner_max[2];
-    if (kHs64DirectPeerMax<T> || idx_in_warpgroup % 4 == 0) {
+    if (kHs64Wg1DirectPeerMax<T> || idx_in_warpgroup % 4 == 0) {
         CUTLASS_PRAGMA_UNROLL
         for (int local_row_idx = 0; local_row_idx < 2; ++local_row_idx) {
             int row_idx = row_idx0 + local_row_idx * 8;
@@ -2230,11 +2233,11 @@ __forceinline__ __device__ void wg1_bunch_0_pre_crosscut_finish(
     CUTLASS_PRAGMA_UNROLL
     for (int local_row_idx = 0; local_row_idx < 2; ++local_row_idx) {
         float cur_max = r_cur_max[local_row_idx];
-        if (kHs64DirectPeerMax<T> || idx_in_warpgroup % 4 == 0) {
+        if (kHs64Wg1DirectPeerMax<T> || idx_in_warpgroup % 4 == 0) {
             cur_max = max(cur_max, partner_max[local_row_idx]);
         }
         int lane = threadIdx.x & 31;
-        if constexpr (!kHs64DirectPeerMax<T>)
+        if constexpr (!kHs64Wg1DirectPeerMax<T>)
             cur_max = __shfl_sync(0xffffffff, cur_max, (lane / 4) * 4);
         r_cur_max[local_row_idx] = cur_max * scale_softmax_log2;
     }
