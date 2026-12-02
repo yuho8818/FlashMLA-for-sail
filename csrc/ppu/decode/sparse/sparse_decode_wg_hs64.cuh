@@ -133,6 +133,23 @@ inline constexpr Hs64Worklist kWorklist<Hs64V40CompleteDecode<W>> = W;
 
 template<typename T> struct Hs64PackedExtraStep : T {};
 template<typename T> inline constexpr int kPackedMain<Hs64PackedExtraStep<T>> = kPackedMain<T>;
+template<typename T> inline constexpr bool kHs64PrecomputedRowOffsets = false;
+template<typename T>
+inline constexpr bool kHs64PrecomputedRowOffsets<Hs64PackedExtraStep<T>> = kHs64PrecomputedRowOffsets<T>;
+
+template<typename T>
+__device__ __forceinline__ typename T::kv_offset_t* hs64_precomputed_row_offsets() {
+    using Plan = typename T::SharedMemoryPlan;
+    constexpr size_t bytes = (128 + 512) * sizeof(typename T::kv_offset_t);
+    constexpr size_t end = offsetof(Plan, smem_even_high);
+    static_assert(end >= bytes);
+    constexpr size_t start = end - bytes;
+    // This alignment gap follows the last K barrier and precedes the even high bank.
+    static_assert(start % 16 == 0 && start >= offsetof(Plan, barriers_K1) + sizeof(Plan::barriers_K1));
+    static_assert(!T::kIsPrefill && !T::kParkQ5Fragment);
+    extern __shared__ char wksp_buf[];
+    return reinterpret_cast<typename T::kv_offset_t*>(wksp_buf + start);
+}
 template<typename T> inline constexpr bool kPackedExtraStep = false;
 template<typename T> inline constexpr bool kPackedExtraStep<Hs64PackedExtraStep<T>> = true;
 template<typename T> inline constexpr bool kSplitEvenFp4 = false;
@@ -2958,9 +2975,20 @@ __forceinline__ __device__ void compute_K_addr_bf16(
     const int pair = lane >> 3;
     const bool owns_pass1 = (lane & 4) != 0;
     const int token_id = warp * 4 + pair + (owns_pass1 ? 32 : 0);
-    const int t_idx = (token_id < tile_valid) ? pre_token_idx[0] : -1;
+    const int t_idx = !kHs64PrecomputedRowOffsets<T> && token_id < tile_valid ? pre_token_idx[0] : -1;
     bool meta_valid;
-    if constexpr (kHs64FusedPackedFp4<T>) {
+    AtomOffset checked_atom = kInvalidAtom;
+    AtomOffset checked_peer = kInvalidAtom;
+    if constexpr (kHs64PrecomputedRowOffsets<T>) {
+        static_assert(sizeof(AtomOffset) == 4 && kBlockN == 64);
+        const bool in_range = static_cast<unsigned>(effective_block) < (USE_EXTRA ? 8u : 2u);
+        tile_valid = in_range ? tile_valid : 0;
+        const auto* base = hs64_precomputed_row_offsets<T>() + (USE_EXTRA ? 128 : 0)
+                         + (in_range ? effective_block : 0) * kBlockN;
+        checked_atom = token_id < tile_valid ? base[token_id] : kInvalidAtom;
+        checked_peer = __shfl_xor_sync(0xffffffffu, checked_atom, 4);
+        meta_valid = checked_atom != kInvalidAtom;
+    } else if constexpr (kHs64FusedPackedFp4<T>) {
         static_assert(!T::kIsPrefill && T::kExtraFP4 &&
                       (kPackedMain<T> == 128 || kPackedMain<T> == 256));
         // Tight pages give linear token addresses. Their physical extents are
@@ -3008,7 +3036,9 @@ __forceinline__ __device__ void compute_K_addr_bf16(
     }
 
     AtomOffset meta_atom = kInvalidAtom;
-    if constexpr (T::kIsPrefill && T::kArch == 89 && T::kHasExtraKTile &&
+    if constexpr (kHs64PrecomputedRowOffsets<T>) {
+        meta_atom = checked_atom;
+    } else if constexpr (T::kIsPrefill && T::kArch == 89 && T::kHasExtraKTile &&
                   !T::kMultiPrefillHeadTiles) {
         // Unsigned arithmetic is safe for invalid indices; select the sentinel
         // afterward to avoid an execution-mask flush during pending K copies.
@@ -3046,10 +3076,15 @@ __forceinline__ __device__ void compute_K_addr_bf16(
         }
     }
 
-    AtomOffset peer_atom = __shfl_xor_sync(0xffffffff, static_cast<uint32_t>(meta_atom), 4);
-    if constexpr (sizeof(AtomOffset) > sizeof(uint32_t)) {
-        const uint32_t high = __shfl_xor_sync(0xffffffff, static_cast<uint32_t>(meta_atom >> 32), 4);
-        peer_atom |= static_cast<uint64_t>(high) << 32;
+    AtomOffset peer_atom;
+    if constexpr (kHs64PrecomputedRowOffsets<T>) {
+        peer_atom = checked_peer;
+    } else {
+        peer_atom = __shfl_xor_sync(0xffffffff, static_cast<uint32_t>(meta_atom), 4);
+        if constexpr (sizeof(AtomOffset) > sizeof(uint32_t)) {
+            const uint32_t high = __shfl_xor_sync(0xffffffff, static_cast<uint32_t>(meta_atom >> 32), 4);
+            peer_atom |= static_cast<uint64_t>(high) << 32;
+        }
     }
     const AtomOffset atom0 = owns_pass1 ? peer_atom : meta_atom;
     const AtomOffset atom1 = owns_pass1 ? meta_atom : peer_atom;
@@ -4451,7 +4486,7 @@ __forceinline__ __device__ void issue_K_load_bf16(
         cutlass::arch::cpasync_barrier_arrive_noinc(barriers_K);
     }
 
-    if constexpr (DO_PREFETCH) {
+    if constexpr (DO_PREFETCH && !kHs64PrecomputedRowOffsets<T>) {
         if (next_block_idx < end_block_idx) {
             int next_eff_block;
             const int *next_idx_base;
@@ -4493,6 +4528,10 @@ __forceinline__ __device__ void hs64_prefetch_next_indices(
     int *pre_token_idx, int next_block_idx, int end_block_idx)
 {
     constexpr int kBlockN = T::kBlockN;
+    if constexpr (kHs64PrecomputedRowOffsets<T>) {
+        pre_token_idx[0] = -1;
+        return;
+    }
     if (next_block_idx < end_block_idx) {
         int next_eff_block;
         const int *next_idx_base;
@@ -5914,6 +5953,23 @@ __forceinline__ __device__ void hs64_attention(
             __mbarrier_init(&barriers_K1[i], 256);
         }
     }
+    if constexpr (kHs64PrecomputedRowOffsets<T>) {
+        static_assert(T::NUM_THREADS == 512 && kPackedMain<T> == 128);
+        using Offset = typename T::kv_offset_t;
+        constexpr Offset invalid = ~Offset{0};
+        auto* offsets = hs64_precomputed_row_offsets<T>();
+        const int token = threadIdx.x;
+        if (token < 128) {
+            const auto* ids = hs64_query_indices<false>(params) + size_t(blockIdx.z) * params.indices_batch_stride;
+            const unsigned id = static_cast<unsigned>(ids[token]);
+            const unsigned capacity = unsigned(params.num_blocks) * unsigned(params.page_block_size);
+            offsets[token] = id < capacity ? Offset(id) * (528 / 8) : invalid;
+        }
+        const auto* ids = hs64_query_indices<true>(params) + size_t(blockIdx.z) * params.extra_indices_batch_stride;
+        const unsigned id = static_cast<unsigned>(ids[token]);
+        const unsigned capacity = unsigned(params.extra_num_blocks) * unsigned(params.extra_page_block_size);
+        offsets[128 + token] = id < capacity ? Offset(id) * (288 / 4) : invalid;
+    }
     __syncthreads();  // ensure all threads see initialized mbarriers
     Hs64MbarPhase<T> cur_phase_Q = 0, cur_phase_K0 = 0, cur_phase_K1 = 0;
 
@@ -6157,6 +6213,10 @@ __forceinline__ __device__ void hs64_attention(
             if (_blk < 0 || _blk >= end_block_idx) {
                 CUTLASS_PRAGMA_UNROLL
                 for (int p = 0; p < T::kGmemPasses; ++p) _out[p] = -1;
+                return;
+            }
+            if constexpr (kHs64PrecomputedRowOffsets<T>) {
+                _out[0] = _out[1] = -1;
                 return;
             }
             int _eff;

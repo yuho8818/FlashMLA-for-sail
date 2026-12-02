@@ -18,9 +18,21 @@ struct FusedHs64PackedTraits
         !Norm && !ExtraFP4 && MainCapacity == 128 && Worklist == flashmla::dsa::hs64::Hs64Worklist::Flat;
 };
 
+template<bool FloatKV>
+struct FusedHs64CheckedPackedTraits : FusedHs64PackedTraits<
+    false, true, 128, flashmla::dsa::hs64::Hs64Worklist::Single, 89, FloatKV, false> {};
+
 }
 
 namespace flashmla::dsa::hs64 {
+
+template<bool FloatKV>
+using Hs64CheckedRows = fused_norm_rope_attn_rope_cast_fwd::core_attn::FusedHs64CheckedPackedTraits<FloatKV>;
+template<bool FloatKV> inline constexpr bool kHs64PrecomputedRowOffsets<Hs64CheckedRows<FloatKV>> = true;
+template<bool FloatKV> inline constexpr int kPackedMain<Hs64CheckedRows<FloatKV>> = 128;
+template<bool FloatKV> inline constexpr Hs64Worklist kWorklist<Hs64CheckedRows<FloatKV>> = Hs64Worklist::Single;
+template<bool FloatKV> inline constexpr bool kHs64Wg1DirectPeerMax<Hs64CheckedRows<FloatKV>> = true;
+template<bool FloatKV> inline constexpr bool kSplitEvenFp4<Hs64PackedExtraStep<Hs64CheckedRows<FloatKV>>> = true;
 
 // Only full extra-tile transitions in the complete-query H64 packed kernel.
 template<bool FloatKV>
@@ -84,6 +96,17 @@ static void launch_fused_hs64_packed(const FusedHs64Params<PerTokenScale>& param
     using T = FusedHs64PackedTraits<Norm, ExtraFP4, MainCapacity, Worklist, Arch, FloatKV, PerTokenScale>;
     const int grid_rows = Worklist == flashmla::dsa::hs64::Hs64Worklist::Single
         ? params.b : kFusedHs64PackedSmCount<Arch>;
+    if constexpr (!Norm && ExtraFP4 && MainCapacity == 128 && Arch == 89 && !PerTokenScale &&
+                  Worklist == flashmla::dsa::hs64::Hs64Worklist::Single) {
+        // At 512 flattened rows the measured full-width kernel benefits from shared row offsets.
+        const bool measured_layout = params.page_block_size == 64 && params.extra_page_block_size == 128 &&
+            params.k_batch_stride == 64 * 528 && params.extra_k_batch_stride == 128 * 288;
+        if (measured_layout && params.b == 512 && params.topk == 128 && params.extra_topk == 512 &&
+            !params.topk_len_ptr && !params.extra_topk_len_ptr) {
+            launch_fused_hs64_wi<FusedHs64CheckedPackedTraits<FloatKV>>(params, grid_rows, stream);
+            return;
+        }
+    }
     launch_fused_hs64_wi<T>(params, grid_rows, stream);
 }
 

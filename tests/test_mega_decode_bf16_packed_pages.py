@@ -6,13 +6,12 @@ import torch
 
 
 @torch.inference_mode()
-def test_bf16_packed_64_128_pages():
+def check_bf16_packed_pages(rows, *, implicit_lengths):
     if not torch.cuda.is_available() or "M890" not in torch.cuda.get_device_name():
         raise SkipTest("requires M890P BF16 decode")
     from flash_mla.fused_norm_rope_attn_rope_cast import decode
 
     device = "cuda"
-    rows = 64
     # Allocate backing guard pages so that an incorrectly accepted index
     # produces a detectable value without reading outside the allocation.
     main = torch.zeros((6, 64, 1, 528), device=device, dtype=torch.uint8)[:3]
@@ -35,6 +34,17 @@ def test_bf16_packed_64_128_pages():
     main_len = torch.where(mode < 2, 2, 0).int()
     extra_len = torch.where(mode % 2 == 0, 2, 0).int()
 
+    if implicit_lengths:
+        # Noncontiguous rows, last valid token in the final tile, and a guard-page ID.
+        def full_width_ids(width, extent, selected):
+            ids = torch.full((rows, width + 8), -1, dtype=torch.int32, device=device)[:, :width]
+            ids[:, 0] = extent
+            ids[selected, -1] = extent - 1
+            return ids
+        indices = full_width_ids(128, 3 * 64, mode < 2)
+        extra_indices = full_width_ids(512, 3 * 128, mode % 2 == 0)
+        main_len, extra_len = None, None
+
     def run():
         return decode(False, 1e-4, pos, False, 64, rope, 8, 32, True, True, True,
                       q, main, indices, 1., attn_sink=sink, topk_length=main_len,
@@ -56,10 +66,22 @@ def test_bf16_packed_64_128_pages():
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
         captured = run()
-    main_len.zero_()
-    extra_len.fill_(512)
+    if implicit_lengths:
+        indices[:, -1] = -1
+        extra_indices[:, -1] = 3 * 128 - 1
+    else:
+        main_len.zero_()
+        extra_len.fill_(512)
     graph.replay()
     check(captured, [1.] * 4, [0.] * 4)
+
+
+def test_bf16_packed_64_128_pages():
+    check_bf16_packed_pages(64, implicit_lengths=False)
+
+
+def test_bf16_packed_full_row_offsets():
+    check_bf16_packed_pages(512, implicit_lengths=True)
 
 
 @torch.inference_mode()
