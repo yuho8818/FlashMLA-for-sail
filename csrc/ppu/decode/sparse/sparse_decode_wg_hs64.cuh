@@ -2959,10 +2959,10 @@ __forceinline__ __device__ void compute_K_addr_bf16(
     if constexpr (kHs64FusedPackedFp4<T>) {
         static_assert(!T::kIsPrefill && T::kExtraFP4 &&
                       (kPackedMain<T> == 128 || kPackedMain<T> == 256));
-        // The packed cache range check keeps both token extents below 2^31.
-        constexpr int kPageShift = USE_EXTRA ? 6 : (kPackedMain<T> == 256 ? 8 : 7);
-        const unsigned int page_count = USE_EXTRA ? params.extra_num_blocks : params.num_blocks;
-        meta_valid = static_cast<unsigned int>(t_idx) < (page_count << kPageShift);
+        // Tight pages give linear token addresses. Their physical extents are
+        // independent of the logical top-k used to specialize the tile loop.
+        const unsigned pages = USE_EXTRA ? params.extra_num_blocks : params.num_blocks;
+        meta_valid = static_cast<unsigned>(t_idx) < pages * static_cast<unsigned>(page_block_size);
     } else if constexpr (kHs64FusedDirectQueries<T>) {
         // Both direct pools have power-of-two pages. Check the page before
         // encoding its address, including when narrow offsets are selected.
@@ -3929,13 +3929,18 @@ __forceinline__ __device__ void hs64_finish_v41_fp4_even(
             packed_low[tile] = hs64_load_quant_shared_u64(
                 stage + data_offset + tile * 32 + wide_lane * 8);
         }
-        const uint4 scales_low = hs64_load_quant_shared_u128(stage + scale_offset);
-        const uint32_t low_words[4] = {scales_low.x, scales_low.y, scales_low.z, scales_low.w};
-        #pragma unroll
-        for (int tile = 0; tile < 4; ++tile) {
-            const uint8_t raw = static_cast<uint8_t>(low_words[tile] >> (8 * wide_lane));
-            hs64_store_v41_fp4_tile<T>(low, token, lane, tile, tile, packed_low[tile], raw, valid[pass]);
-        }
+        auto convert_low = [&]() {
+            const uint4 scales_low = hs64_load_quant_shared_u128(stage + scale_offset);
+            const uint32_t low_words[4] = {scales_low.x, scales_low.y, scales_low.z, scales_low.w};
+            #pragma unroll
+            for (int tile = 0; tile < 4; ++tile) {
+                const uint8_t raw = static_cast<uint8_t>(low_words[tile] >> (8 * wide_lane));
+                hs64_store_v41_fp4_tile<T>(low, token, lane, tile, tile, packed_low[tile], raw, valid[pass]);
+            }
+        };
+        if constexpr (!kHs64FusedPackedFp4<T>) convert_low();
+        // In fused decode, start the high reads before converting the low half.
+        // Both halves are still read before any writer reuses the packed bank.
         uint64_t packed_high[4];
         #pragma unroll
         for (int tile = 4; tile < 8; ++tile) {
@@ -3944,6 +3949,7 @@ __forceinline__ __device__ void hs64_finish_v41_fp4_even(
         }
         const uint4 scales_high = hs64_load_quant_shared_u128(stage + scale_offset + 16);
         const uint32_t high_words[4] = {scales_high.x, scales_high.y, scales_high.z, scales_high.w};
+        if constexpr (kHs64FusedPackedFp4<T>) convert_low();
         // Owners from BOTH original passes have now captured all remaining
         // packed data and scales before any thread overwrites the high bank.
         hs64_shared_exchange_sync<T>(6, 256);

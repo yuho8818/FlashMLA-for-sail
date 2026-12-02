@@ -1,0 +1,62 @@
+"""Check physical token bounds for the H64 BF16 paged decode kernel."""
+from unittest import SkipTest
+import math
+
+import torch
+
+
+@torch.inference_mode()
+def test_bf16_packed_64_128_pages():
+    if not torch.cuda.is_available() or "M890" not in torch.cuda.get_device_name():
+        raise SkipTest("requires M890P BF16 decode")
+    from flash_mla.fused_norm_rope_attn_rope_cast import decode
+
+    device = "cuda"
+    rows = 64
+    # Allocate backing guard pages so that an incorrectly accepted index
+    # produces a detectable value without reading outside the allocation.
+    main = torch.zeros((6, 64, 1, 528), device=device, dtype=torch.uint8)[:3]
+    extra = torch.zeros((4, 128, 1, 288), device=device, dtype=torch.uint8)[:3]
+    main[-1, -1, 0, :512] = 0x38  # E4M3 1
+    main[-1, -1, 0, 512:] = 127    # E8M0 1
+    extra[-1, -1, 0, :256] = 0x44  # two E2M1 values of 2
+    extra[-1, -1, 0, 256:] = 0x38
+    indices = torch.full((rows, 128), -1, dtype=torch.int32, device=device)
+    extra_indices = torch.full((rows, 512), -1, dtype=torch.int32, device=device)
+    for index, extent in ((indices, 3 * 64), (extra_indices, 3 * 128)):
+        index[:, 0] = extent - 1
+        index[:, 1] = extent
+    q = torch.zeros((rows, 64, 512), dtype=torch.bfloat16, device=device)
+    pos = torch.zeros(rows, dtype=torch.int32, device=device)
+    rope = torch.zeros((1, 64), dtype=torch.float32, device=device)
+    rope[:, :32] = 1
+    sink = torch.zeros(64, dtype=torch.float32, device=device)
+    mode = torch.arange(rows, device=device) % 4
+    main_len = torch.where(mode < 2, 2, 0).int()
+    extra_len = torch.where(mode % 2 == 0, 2, 0).int()
+
+    def run():
+        return decode(False, 1e-4, pos, False, 64, rope, 8, 32, True, True, True,
+                      q, main, indices, 1., attn_sink=sink, topk_length=main_len,
+                      extra_k_cache=extra, extra_indices_in_kvcache=extra_indices,
+                      extra_topk_length=extra_len, fp8_compute=False)
+
+    def check(output, values, logsum):
+        codes, scales, lse = output
+        expected = torch.tensor(values, dtype=torch.float32, device=device)[mode]
+        exponent = torch.ceil(torch.log2(expected.clamp_min(1e-4) / 448))
+        expected_codes = (expected / exponent.exp2()).to(torch.float8_e4m3fn).view(torch.uint8)
+        torch.testing.assert_close(codes.view(torch.uint8), expected_codes[:, None, None].expand_as(codes))
+        scale_bytes = scales.contiguous().view(torch.uint8)
+        torch.testing.assert_close(scale_bytes, (exponent + 127).byte()[:, None, None].expand_as(scale_bytes))
+        expected_lse = torch.tensor(logsum, dtype=torch.float32, device=device)[mode]
+        torch.testing.assert_close(lse, expected_lse[:, None].expand_as(lse), rtol=0, atol=1e-6)
+
+    check(run(), [1., .5, 1., 0.], [math.log(2), 0., 0., math.inf])
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run()
+    main_len.zero_()
+    extra_len.fill_(512)
+    graph.replay()
+    check(captured, [1.] * 4, [0.] * 4)

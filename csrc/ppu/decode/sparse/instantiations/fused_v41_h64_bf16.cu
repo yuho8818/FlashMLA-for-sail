@@ -155,6 +155,15 @@ static void run_fused_hs64_direct_output(const OutputParams<PerTokenScale>& p, i
                 p.num_blocks, p.page_block_size, 528, 8, p.stride_kv_s_kv) &&
             (!p.extra_kv || flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
                 p.extra_num_blocks, p.extra_page_block_size, 288, 4, p.stride_extra_kv_block))) {
+            if constexpr (!PerTokenScale) {
+                if (p.output_format == OutputFormat::FP8 && p.page_block_size == 64 &&
+                    p.extra_page_block_size == 128 && p.stride_kv_s_kv == 64 * 528 &&
+                    p.stride_extra_kv_block == 128 * 288 && p.extra_kv) {
+                    launch_fused_hs64_packed<false, true, 128, flashmla::dsa::hs64::Hs64Worklist::Single,
+                                             Arch, FloatKV>(params, p.stream);
+                    return;
+                }
+            }
             using Narrow = FusedHs64DirectTraits<Arch, FloatKV, PerTokenScale, false>;
             launch_fused_hs64_wi<Narrow>(params, grid_rows, p.stream);
             return;
