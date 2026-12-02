@@ -153,6 +153,7 @@ __device__ __forceinline__ typename T::kv_offset_t* hs64_precomputed_row_offsets
 template<typename T> inline constexpr bool kPackedExtraStep = false;
 template<typename T> inline constexpr bool kPackedExtraStep<Hs64PackedExtraStep<T>> = true;
 template<typename T> inline constexpr bool kSplitEvenFp4 = false;
+template<typename T> inline constexpr bool kSplitLocalProbabilityGroup = false;
 
 using namespace cute;
 
@@ -4947,7 +4948,17 @@ __forceinline__ __device__ void wg0_subroutine(
         // (4,2) layout: each N-warp only has 16/32 P columns, localP broken.
         // Save rPb to sP0 temporarily, per-WG barrier, then remoteP from SMEM.
         save_rP0_to_sP<T>(rPb, sP0, idx_in_warpgroup);
-        { int _cbar = 6 + (int)(threadIdx.x >> 8); hs64_shared_exchange_sync<T>(_cbar, 256); }
+        if constexpr (kSplitLocalProbabilityGroup<T>) {
+            static_assert(T::kIsCrossCut && T::kUsePv2x4 && kSplitEvenFp4<T>);
+            wg0_scale0_rO0<T>(rO0, sScale0, idx_in_warpgroup, &wg0_softmax_sums, rL);
+            // Four warps of the same parity produce and consume all columns for 32 heads.
+            // The preceding CTA-wide scale0 barrier has retired the max reductions.
+            const int head_group = (idx_in_warpgroup / 32) & 1;
+            hs64_shared_exchange_sync<T>(13 + head_group, 128);
+        } else {
+            const int group_barrier = 6 + int(threadIdx.x >> 8);
+            hs64_shared_exchange_sync<T>(group_barrier, 256);
+        }
         if constexpr (T::kV41FP8 && T::kExtraFP4 && T::kUseEvenHighBank &&
                       !IS_BLK0_LAST && !IS_BLK1_LAST) {
             if (ori_block_max >= 0 && nxt_block0 >= ori_block_max) {
@@ -4973,7 +4984,7 @@ __forceinline__ __device__ void wg0_subroutine(
                 reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(scale_scratch)),
                 idx_in_warpgroup, use_extra, precomp_ptr0, precomp_valid0, pre_token_idx);
         }
-        if constexpr (kSplitEvenFp4<T>) {
+        if constexpr (kSplitEvenFp4<T> && !kSplitLocalProbabilityGroup<T>) {
             static_assert(T::kIsCrossCut && T::kQuantizedCache);
             wg0_scale0_rO0<T>(rO0, sScale0, idx_in_warpgroup, &wg0_softmax_sums, rL);
         }
@@ -5561,6 +5572,10 @@ __forceinline__ __device__ void wg1_subroutine(
             cutlass::arch::NamedBarrier::arrive(
                 T::NUM_THREADS,
                 static_cast<cutlass::arch::ReservedNamedBarriers>(2));
+        } else if constexpr (kSplitLocalProbabilityGroup<T>) {
+            // WG1 has read scale0 and published P1 at its local barrier.
+            // WG0 still waits for all of WG1 before reading scale1 and replacing P0.
+            __ppu_barrier_arrive(2, T::NUM_THREADS, 15u);
         } else {
             hs64_shared_exchange_sync<T>(2, T::NUM_THREADS);  // sScale1Ready
         }

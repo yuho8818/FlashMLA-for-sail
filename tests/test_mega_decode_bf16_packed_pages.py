@@ -130,3 +130,52 @@ def test_bf16_packed_fp4_tile_handoff():
     assert torch.equal(scales.contiguous().view(torch.uint8), expected_scales.reshape(rows, 8, 128))
     expected_lse = counts.float().log().masked_fill(counts == 0, math.inf)
     torch.testing.assert_close(lse, expected_lse[:, None].expand_as(lse), atol=1e-6, rtol=0)
+
+
+@torch.inference_mode()
+def test_bf16_packed_probability_groups_on_graph_replay():
+    if not torch.cuda.is_available() or "M890" not in torch.cuda.get_device_name():
+        raise SkipTest("requires M890P BF16 decode")
+    from flash_mla.fused_norm_rope_attn_rope_cast import decode
+
+    # The implicit 128-row schedule splits the probability publish barrier by head.
+    # Explicit full lengths compute the same row using the general schedule.
+    device = "cuda"
+    rng = torch.Generator(device=device).manual_seed(137)
+    rows = 128
+    q = torch.randn((rows, 64, 512), dtype=torch.bfloat16, device=device, generator=rng)
+    positions = torch.zeros(rows, dtype=torch.int32, device=device)
+    rope = torch.zeros((1, 64), dtype=torch.float32, device=device)
+    rope[:, :32] = 1
+    sink = torch.linspace(-1, 1, 64, dtype=torch.float32, device=device)
+    main = torch.full((1, 64, 1, 528), 0x38, dtype=torch.uint8, device=device)
+    main[..., 512:] = 127
+    extra = torch.randint(0, 256, (2, 128, 1, 288), dtype=torch.uint8, device=device, generator=rng)
+    extra[..., 256:] = 0x38
+    ids = torch.randint(0, 64, (rows, 128), dtype=torch.int32, device=device, generator=rng)
+    more = torch.randint(0, 256, (rows, 512), dtype=torch.int32, device=device, generator=rng)
+    more[:, ::11] = -1
+    main_len = torch.full((rows,), 128, dtype=torch.int32, device=device)
+    extra_len = torch.full((rows,), 512, dtype=torch.int32, device=device)
+
+    def run(explicit):
+        return decode(
+            False, 1e-4, positions, False, 64, rope, 8, 32, True, True, True,
+            q, main, ids, 512**-0.5, attn_sink=sink,
+            topk_length=main_len if explicit else None, extra_k_cache=extra,
+            extra_indices_in_kvcache=more, extra_topk_length=extra_len if explicit else None,
+            fp8_compute=False,
+        )
+
+    def compare(actual):
+        for value, expected in zip(actual, run(True)):
+            assert torch.equal(value.contiguous().view(torch.uint8), expected.contiguous().view(torch.uint8))
+
+    compare(run(False))
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = run(False)
+    for shift in (17, 63):
+        more.copy_(more.roll(shift, dims=1))
+        graph.replay()
+        compare(captured)
