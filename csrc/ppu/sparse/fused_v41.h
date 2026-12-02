@@ -86,6 +86,8 @@ template<int Heads, bool EnableNorm, bool ExtraFP4>
 void run_fused_norm_rope_attn_rope_cast_decode_splitkv_fp8_kernel(
     const Params& params, const SplitKVParams& split);
 
+void run_fused_decode_h64_fp8_direct(const Params& params);
+
 template<bool Norm>
 bool run_fused_norm_rope_attn_rope_cast_decode_native_wi(
     const Params& params, const SplitKVParams& splitkv);

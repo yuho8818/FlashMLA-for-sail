@@ -7,9 +7,25 @@
 #include "params.h"
 #include "kerutils/common/common.h"
 #include "utils.h"
+#include "small_v41_split.cuh"
 
+template <bool ClampLengths>
+__device__ __forceinline__ int sparse_decode_length(
+    const int* lengths, int row, int capacity, int* clamped) {
+    if (!lengths) return capacity;
+    const int length = __ldg(lengths + row);
+    if constexpr (ClampLengths) {
+        const int value = max(0, min(length, capacity));
+        clamped[row] = value;
+        return value;
+    }
+    return length;
+}
+
+template <bool ClampLengths, bool CheckSkew = false>
 __global__ void __launch_bounds__(32, 1, 1)
-get_mla_metadata_kernel(__grid_constant__ const Mla_metadata_params params) {
+get_mla_metadata_kernel(__grid_constant__ const Mla_metadata_params params,
+                        int* main_lengths, int* extra_lengths) {
     int *seqlens_k_ptr = params.seqlens_k_ptr;
     int *tile_scheduler_metadata_ptr = params.tile_scheduler_metadata_ptr;
     int *num_splits_ptr = params.num_splits_ptr;
@@ -24,6 +40,7 @@ get_mla_metadata_kernel(__grid_constant__ const Mla_metadata_params params) {
     int* seqlens_k_shared = shared_mem + batch_size*2+1; // [batch_size]
 
     int total_num_blocks = 0;
+    int max_num_blocks = 0;
     for (int i = threadIdx.x; i < batch_size; i += 32) {
         int cur_s_k;
         if (params.topk == -1) {
@@ -31,24 +48,46 @@ get_mla_metadata_kernel(__grid_constant__ const Mla_metadata_params params) {
             cur_s_k = __ldg(seqlens_k_ptr + i);
         } else {
             // Sparse model, cur_s_k = topk (+ extra topk)
-            cur_s_k = params.topk_length ? __ldg(params.topk_length + i) : params.topk;
+            cur_s_k = sparse_decode_length<ClampLengths>(
+                params.topk_length, i, params.topk, main_lengths);
             // FIXME.
             if (cur_s_k == 0) cur_s_k = 1;  // Ensure the main loop will never be empty
             if (params.extra_topk) {
                 cur_s_k = cutlass::round_up(cur_s_k, block_size_n);
-                cur_s_k += params.extra_topk_length ? __ldg(params.extra_topk_length + i) : params.extra_topk;
+                cur_s_k += sparse_decode_length<ClampLengths>(
+                    params.extra_topk_length, i, params.extra_topk, extra_lengths);
             }
         }
         // NOTE if seqlens_k is 0, the sequence will have 1 block. We will correct this later in this kernel.
         seqlens_k_shared[i] = cur_s_k;
         int num_blocks = cutlass::ceil_div(max(1, cur_s_k), block_size_n);
         total_num_blocks += num_blocks + fixed_overhead_num_blocks;
+        if constexpr (CheckSkew) max_num_blocks = max(max_num_blocks, num_blocks);
         num_blocks_shared[i] = num_blocks;
     }
     for (int offset = 16; offset >= 1; offset /= 2) {
         total_num_blocks += __shfl_xor_sync(uint32_t(-1), total_num_blocks, offset);
+        if constexpr (CheckSkew)
+            max_num_blocks = max(max_num_blocks, __shfl_xor_sync(uint32_t(-1), max_num_blocks, offset));
     }
     __syncwarp();
+
+    if constexpr (CheckSkew) {
+        // A few long rows can dominate a lightly loaded grid. In that case
+        // retain the regular split plan so several CTAs can work on each.
+        const int kv_blocks = total_num_blocks - batch_size * fixed_overhead_num_blocks;
+        if (max_num_blocks < 8 || kv_blocks > 2 * batch_size) {
+            for (int row = threadIdx.x; row < num_sm_parts; row += 32) {
+                int* metadata = tile_scheduler_metadata_ptr + row * TileSchedulerMetaDataSize;
+                const int total_k = row < batch_size ? seqlens_k_shared[row] : 0;
+                *reinterpret_cast<int4*>(metadata) = int4{row, 0, row, total_k};
+                metadata[4] = 0;
+            }
+            for (int row = threadIdx.x; row <= batch_size; row += 32)
+                num_splits_ptr[row] = row;
+            return;
+        }
+    }
 
     if (threadIdx.x == 0) {
         int payload = cutlass::ceil_div(total_num_blocks, num_sm_parts) + fixed_overhead_num_blocks;
@@ -96,8 +135,72 @@ get_mla_metadata_kernel(__grid_constant__ const Mla_metadata_params params) {
 
 void get_mla_metadata_func(Mla_metadata_params &params, hggcStream_t stream) {
     int smem_size = sizeof(int) * (params.batch_size*3+1);
-    CHECK_CUDA(hggcFuncSetAttribute(get_mla_metadata_kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    get_mla_metadata_kernel<<<1, 32, smem_size, stream>>>(params);
+    CHECK_CUDA(hggcFuncSetAttribute(get_mla_metadata_kernel<false>, hggcFuncAttributeMaxDynamicSharedMemorySize, smem_size));
+    get_mla_metadata_kernel<false><<<1, 32, smem_size, stream>>>(params, nullptr, nullptr);
+    CHECK_CUDA_KERNEL_LAUNCH();
+}
+
+__global__ void __launch_bounds__(32, 1, 1)
+get_mla_complete_query_metadata_kernel(__grid_constant__ const Mla_metadata_params params,
+                                       int* main_lengths, int* extra_lengths) {
+    const int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row > params.batch_size) return;
+    params.num_splits_ptr[row] = row;
+    if (row == params.batch_size) return;
+
+    int total_k = max(1, sparse_decode_length<true>(
+        params.topk_length, row, params.topk, main_lengths));
+    if (params.extra_topk > 0) {
+        total_k = cutlass::round_up(total_k, params.block_size_n);
+        total_k += sparse_decode_length<true>(
+            params.extra_topk_length, row, params.extra_topk, extra_lengths);
+    }
+    int* metadata = params.tile_scheduler_metadata_ptr + row * TileSchedulerMetaDataSize;
+    *reinterpret_cast<int4*>(metadata) = int4{row, 0, row, total_k};
+    metadata[4] = 0;
+}
+
+// Eight warps prepare eight independent entries. BF16 consumes them with the
+// original attention and combine kernels, preserving their arithmetic exactly.
+__global__ void get_mla_small_v41_metadata_kernel(__grid_constant__ const Mla_metadata_params p,
+                                                  int* clamped_main, int* clamped_extra) {
+    const int slot = blockIdx.x * 8 + threadIdx.x / 32;
+    if (slot >= p.num_sm_parts) return;
+    const auto tile = flashmla::small_v41_split::locate(
+        slot, p.batch_size, p.num_sm_parts, p.topk_length, p.extra_topk_length,
+        slot == 0, p.num_splits_ptr, clamped_main, clamped_extra);
+    if (threadIdx.x % 32 == 0) {
+        int* meta = p.tile_scheduler_metadata_ptr + slot * TileSchedulerMetaDataSize;
+        *reinterpret_cast<int4*>(meta) = int4{tile.row, tile.begin * 64, tile.row,
+            min(tile.end * 64, tile.main_tiles * 64 + tile.extra)};
+        meta[4] = tile.split;
+    }
+}
+
+void get_mla_small_v41_metadata(const Mla_metadata_params& p, int* clamped_main,
+                                int* clamped_extra, hggcStream_t stream) {
+    get_mla_small_v41_metadata_kernel<<<cutlass::ceil_div(p.num_sm_parts, 8), 256, 0, stream>>>(
+        p, clamped_main, clamped_extra);
+    CHECK_CUDA_KERNEL_LAUNCH();
+}
+
+void get_mla_mega_decode_metadata_func(const Mla_metadata_params& params,
+                                      int* main_lengths, int* extra_lengths,
+                                      bool complete_queries, bool check_skew, hggcStream_t stream) {
+    if (complete_queries) {
+        get_mla_complete_query_metadata_kernel<<<cutlass::ceil_div(params.batch_size + 1, 32),
+            32, 0, stream>>>(params, main_lengths, extra_lengths);
+    } else {
+        // The Mega caller bounds the number of rows, so dynamic shared memory
+        // stays below the default launch limit.
+        const int smem_size = sizeof(int) * (params.batch_size * 3 + 1);
+        if (check_skew)
+            get_mla_metadata_kernel<true, true><<<1, 32, smem_size, stream>>>(
+                params, main_lengths, extra_lengths);
+        else
+            get_mla_metadata_kernel<true><<<1, 32, smem_size, stream>>>(
+                params, main_lengths, extra_lengths);
+    }
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 

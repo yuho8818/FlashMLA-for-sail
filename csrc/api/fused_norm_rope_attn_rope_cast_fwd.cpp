@@ -5,12 +5,18 @@
 #include "ppu/sparse/fused_v41_projection.h"
 
 void get_mla_metadata_func(Mla_metadata_params &params, hggcStream_t stream);
+void get_mla_small_v41_metadata(const Mla_metadata_params& params, int* clamped_main,
+                                int* clamped_extra, hggcStream_t stream);
 void get_mla_uniform_sparse_metadata_func(Mla_metadata_params &params, hggcStream_t stream);
+void get_mla_mega_decode_metadata_func(const Mla_metadata_params& params,
+                                      int* main_lengths, int* extra_lengths,
+                                      bool complete_queries, bool check_skew, hggcStream_t stream);
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 template<bool Norm, bool ExtraFP4>
 void run_fused_norm_rope_attn_rope_cast_decode_hs64_packed(const Params& params);
 void run_fused_norm_rope_attn_rope_cast_decode_hs64_direct(const Params& params, int grid_rows);
+void run_fused_decode_h64_fp8_split(const Params& params, const SplitKVParams& split);
 }
 
 namespace {
@@ -222,6 +228,31 @@ void launch_fused_decode_splitkv(const Params& raw, const at::Tensor& q) {
             return;
         }
     }
+    const bool native_h64 = Heads == 64 && !EnableNorm && ExtraFP4 &&
+        p.arch == 89 && sm_count == 39 && p.per_token_scale &&
+        p.topk == 128 && p.extra_topk == 512 && p.num_blocks > 0 && p.extra_num_blocks > 0 &&
+        (p.page_block_size & (p.page_block_size - 1)) == 0 &&
+        (p.extra_page_block_size & (p.extra_page_block_size - 1)) == 0 &&
+        p.stride_kv_s_kv == int64_t(p.page_block_size) * 528 &&
+        p.stride_extra_kv_block == int64_t(p.extra_page_block_size) * 288 &&
+        reinterpret_cast<uintptr_t>(p.kv) % 16 == 0 && reinterpret_cast<uintptr_t>(p.extra_kv) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(p.q) % 16 == 0 && p.stride_q_s_q % 8 == 0;
+    if (native_h64 && p.fp8_compute) {
+        if (p.s_q >= 8) {
+            fused::core_attn::run_fused_decode_h64_fp8_direct(p);
+            return;
+        }
+        // At most ten KV tiles per row. The attention CTAs compute their
+        // original scheduler boundaries and emit the prefix used by combine.
+        const int slots = std::min(sm_count, p.s_q * 10);
+        const auto f32 = q.options().dtype(torch::kFloat32);
+        auto counts = torch::empty({p.s_q + 1}, q.options().dtype(torch::kInt32));
+        auto lse = torch::empty({slots, Heads}, f32);
+        auto out = torch::empty({slots, Heads, 512}, f32);
+        fused::core_attn::run_fused_decode_h64_fp8_split(
+            p, {nullptr, counts.data_ptr<int>(), sm_count, lse.data_ptr<float>(), out.data_ptr<float>()});
+        return;
+    }
     if constexpr (Heads == 64 && !EnableNorm) {
         const auto aligned = [](const void* ptr) { return reinterpret_cast<uintptr_t>(ptr) % 16 == 0; };
         const auto pow2 = [](int size) { return size > 0 && (size & (size - 1)) == 0; };
@@ -236,7 +267,11 @@ void launch_fused_decode_splitkv(const Params& raw, const at::Tensor& q) {
             (pure_swa || flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
                 p.extra_num_blocks, p.extra_page_block_size, 288, 4, p.stride_extra_kv_block));
         const bool row_units = p.arch == 89 && !legacy_units;
-        if (direct_arch && p.s_q >= sm_count && p.s_q <= 65535
+        // For moderately underfilled H64 decode, one complete-query CTA per
+        // row avoids the split-KV scheduler and combine launches.
+        const bool small_bf16_direct = p.arch == 89 && ExtraFP4 && !p.fp8_compute
+            && p.per_token_scale && p.s_q >= 8 && p.s_q < sm_count;
+        if (direct_arch && (p.s_q >= sm_count || small_bf16_direct) && p.s_q <= 65535
             && p.topk == 128 && (pure_swa || (ExtraFP4 && p.extra_topk == 512))
             && pow2(p.page_block_size) && (pure_swa || pow2(p.extra_page_block_size))
             && flashmla::dsa::sparse_decode_hs64_v41_cache_range_supported(
@@ -250,7 +285,8 @@ void launch_fused_decode_splitkv(const Params& raw, const at::Tensor& q) {
             // Reuse native H64 attention with complete-query tasks and generic
             // cache addressing and in-kernel length clamps. The packed layout
             // gate above keeps priority.
-            fused::core_attn::run_fused_norm_rope_attn_rope_cast_decode_hs64_direct(p, sm_count);
+            fused::core_attn::run_fused_norm_rope_attn_rope_cast_decode_hs64_direct(
+                p, std::min(p.s_q, sm_count));
             return;
         }
     }
@@ -313,18 +349,27 @@ void launch_fused_decode_splitkv(const Params& raw, const at::Tensor& q) {
             return;
         }
     }
-    at::Tensor main_length, extra_length;
-    if (p.topk_length) {
+    const bool fused_lengths = Heads == 64 && p.arch == 89 && p.s_q <= sm_count &&
+        (p.topk_length || p.extra_topk_length);
+    const bool can_use_complete_queries = Heads == 64 && !EnableNorm && ExtraFP4 &&
+        p.arch == 89 && sm_count == 39 && p.per_token_scale && p.fp8_compute &&
+        p.s_q >= 24 && p.s_q < sm_count && p.topk == 128 && p.extra_topk == 512;
+    const bool check_skew = can_use_complete_queries && fused_lengths && p.s_q < 32;
+    const bool complete_queries = can_use_complete_queries && !check_skew;
+
+    at::Tensor main_length, extra_length, clamped_lengths;
+    if (!fused_lengths && p.topk_length) {
         main_length = torch::from_blob(const_cast<int*>(p.topk_length), {p.s_q},
                                       q.options().dtype(torch::kInt32)).clamp(0, p.topk);
         p.topk_length = main_length.data_ptr<int>();
     }
-    if (p.extra_topk_length) {
+    if (!fused_lengths && p.extra_topk_length) {
         extra_length = torch::from_blob(const_cast<int*>(p.extra_topk_length), {p.s_q},
                                        q.options().dtype(torch::kInt32)).clamp(0, p.extra_topk);
         p.extra_topk_length = extra_length.data_ptr<int>();
     }
-    const int num_sm_parts = std::min(get_num_sm_parts(Heads, 1, p.s_q, true), sm_count);
+    const int num_sm_parts = complete_queries ? p.s_q :
+        std::min(get_num_sm_parts(Heads, 1, p.s_q, true), sm_count);
     const auto int_opts = q.options().dtype(torch::kInt32);
     auto metadata = torch::empty({num_sm_parts, TileSchedulerMetaDataSize}, int_opts);
     auto num_splits = torch::empty({p.s_q + 1}, int_opts);
@@ -339,7 +384,22 @@ void launch_fused_decode_splitkv(const Params& raw, const at::Tensor& q) {
     meta.extra_topk = p.extra_topk;
     meta.topk_length = const_cast<int*>(p.topk_length);
     meta.extra_topk_length = const_cast<int*>(p.extra_topk_length);
-    if (Heads == 64 && p.arch == 89 && p.s_q >= sm_count && p.topk == 128 && p.extra_topk == 512
+    const bool small_bf16 = native_h64 && !p.fp8_compute && p.s_q < 8;
+    if (fused_lengths || complete_queries || small_bf16) {
+        int* clamped_main = nullptr;
+        int* clamped_extra = nullptr;
+        if (p.topk_length || p.extra_topk_length) {
+            clamped_lengths = torch::empty({2, p.s_q}, int_opts);
+            auto* clamped = clamped_lengths.data_ptr<int>();
+            if (p.topk_length) p.topk_length = clamped_main = clamped;
+            if (p.extra_topk_length) p.extra_topk_length = clamped_extra = clamped + p.s_q;
+        }
+        if (small_bf16)
+            get_mla_small_v41_metadata(meta, clamped_main, clamped_extra, p.stream);
+        else
+            get_mla_mega_decode_metadata_func(
+                meta, clamped_main, clamped_extra, complete_queries, check_skew, p.stream);
+    } else if (Heads == 64 && p.arch == 89 && p.s_q >= sm_count && p.topk == 128 && p.extra_topk == 512
         && !p.topk_length && !p.extra_topk_length) {
         get_mla_uniform_sparse_metadata_func(meta, p.stream);
     } else {
@@ -358,9 +418,8 @@ void launch_fused_decode_splitkv(const Params& raw, const at::Tensor& q) {
             if (fused::core_attn::run_fused_norm_rope_attn_rope_cast_decode_native_wi<EnableNorm>(p, splitkv)) return;
         }
     }
-    // the FP8-compute arm differs from the BF16 arm only here.  Both
-    // share the same launcher, params and grid; only the kernel's element type
-    // (and therefore the MMA atom) changes.
+    // The scheduler above selects each arm's grid and metadata. The launcher
+    // below selects the element type and MMA atom.
     //
     // Only Heads == 64 has an FP8 instantiation, so the branch is compiled for
     // that case alone -- otherwise the linker demands symbols for the H8/H128

@@ -755,7 +755,7 @@ struct KVCacheG2SFP8 {
     // raw e4m3 numbers to the QK^T MMA (measured lse 298 against a true 4.85).
     // This variant applies the scale and writes E4M3 back, so the staged
     // buffer stays consumable by the fp8 MMA and by V-direct.
-    template <typename Tensor0, typename Tensor2>
+    template <bool PackedFp8, typename Tensor0, typename Tensor2>
     __forceinline__ __device__ void
     scale_fp8_inplace(Tensor0& Tsr_fp8, Tensor2& scale) {
         auto addr_fp8 = make_smem_ptr(reinterpret_cast<ElementKVCache*>(Tsr_fp8.data().get()));
@@ -786,6 +786,11 @@ struct KVCacheG2SFP8 {
                 cutlass::float_e4m3_t e1; e1.storage = uint8_t((packed >> 8) & 0xFF);
                 cutlass::float_e4m3_t e2; e2.storage = uint8_t((packed >> 16) & 0xFF);
                 cutlass::float_e4m3_t e3; e3.storage = uint8_t((packed >> 24) & 0xFF);
+                if constexpr (PackedFp8) {
+                    p32[m] = fp8x2_from_float(float(e0) * sf, float(e1) * sf)
+                        | (fp8x2_from_float(float(e2) * sf, float(e3) * sf) << 16);
+                    continue;
+                }
                 cutlass::float_e4m3_t o0 = cutlass::float_e4m3_t::from_float(float(e0) * sf);
                 cutlass::float_e4m3_t o1 = cutlass::float_e4m3_t::from_float(float(e1) * sf);
                 cutlass::float_e4m3_t o2 = cutlass::float_e4m3_t::from_float(float(e2) * sf);
@@ -888,6 +893,48 @@ struct KVCacheG2SFP8 {
         }
     }
 };
+
+// One 8-byte row holds every E2M1 magnitude multiplied by this E4M3 scale.
+// Work in units of 2^-10, including the smallest possible product. Round
+// midpoint ties to even and saturate using the same contract as the MMA input.
+struct Fp4ScaledE4M3 {
+    uint2 words[256]{};
+    static constexpr int units(int code) {
+        return code < 8 ? code : (8 + (code & 7)) << ((code >> 3) - 1);
+    }
+    static constexpr unsigned encode(int product) {
+        int lo = 0, hi = 126;
+        while (lo < hi) {
+            const int mid = (lo + hi) / 2;
+            if (2 * units(mid) < product) lo = mid + 1;
+            else hi = mid;
+        }
+        if (!lo) return 0;
+        const int d = 2 * units(lo) - product;
+        const int prev = product - 2 * units(lo - 1);
+        return prev < d || (prev == d && (lo & 1)) ? lo - 1 : lo;
+    }
+    constexpr Fp4ScaledE4M3() {
+        constexpr int twice_mag[8] = {0, 1, 2, 3, 4, 6, 8, 12};
+        for (int s = 0; s < 128; ++s) {
+            for (int m = 0; m < 8; ++m) {
+                const unsigned code = s == 127 ? 127 : encode(units(s) * twice_mag[m]);
+                (m < 4 ? words[s].x : words[s].y) |= code << (8 * (m & 3));
+                const unsigned negative = s == 127 ? 127 : (code | 128);
+                (m < 4 ? words[s + 128].x : words[s + 128].y) |= negative << (8 * (m & 3));
+            }
+        }
+    }
+};
+inline __device__ const Fp4ScaledE4M3 kFp4ScaledE4M3{};
+
+// Select four scaled magnitudes, then put each original nibble sign in bit 7.
+// For either NaN scale the caller supplies a zero sign mask and canonical NaNs.
+__forceinline__ __device__ uint32_t unpack_signed_fp4x4(uint32_t n, uint2 scaled,
+                                                         uint32_t sign_mask) {
+    const uint32_t signs = __byte_perm(n << 4, n, 0x5140) & sign_mask;
+    return __byte_perm(scaled.x, scaled.y, n & 0x7777) ^ signs;
+}
 
 template<int kBlockN, int kNThreads, bool RegisterDecode = false, bool FusedDecode = false>
 struct KVCacheG2SFP4 {
@@ -1002,7 +1049,7 @@ struct KVCacheG2SFP4 {
     // and writes through the E4M3 staging layout the fp8 readers expect, so
     // the buffer footprint is 1x and extra blocks become byte-compatible
     // with regular e4m3 blocks.
-    template <typename Tensor0>
+    template <bool PackedFp8, bool SignedScale = false, typename Tensor0>
     __forceinline__ __device__ void
     cvt_fp4_store_fp8(Tensor0& sK) {
         auto sK_fp8 = make_tensor(
@@ -1026,7 +1073,27 @@ struct KVCacheG2SFP4 {
         #pragma unroll
         for (int w = 0; w < kWideTiles; ++w) {
             __hg_fp8_e4m3 scale_e4m3 = *reinterpret_cast<const __hg_fp8_e4m3*>(&scale_raw[w]);
-            fp4x16_to_e4m3(packed[w], tKrK_fp8(_, _, w), float(scale_e4m3));
+            if constexpr (PackedFp8) {
+                const uint8_t scale = scale_raw[w];
+                const uint2 mag = kFp4ScaledE4M3.words[SignedScale ? scale : (scale & 127)];
+                const uint32_t scale_sign = (scale & 128) * 0x01010101u;
+                const uint32_t sign_mask = (scale & 127) == 127 ? 0u : 0x80808080u;
+                auto words = recast<uint32_t>(tKrK_fp8(_, _, w));
+                #pragma unroll
+                for (int m = 0; m < 4; ++m) {
+                    const uint32_t n = uint32_t(packed[w] >> (m * 16));
+                    if constexpr (SignedScale) {
+                        words[m] = unpack_signed_fp4x4(n, mag, sign_mask);
+                    } else {
+                        const uint32_t dup = __byte_perm(n, 0, 0x1100);
+                        const uint32_t signs = ((dup << 4) & 0x00800080u) | (dup & 0x80008000u);
+                        const uint32_t codes = __byte_perm(mag.x, mag.y, n & 0x7777) ^ signs ^ scale_sign;
+                        words[m] = (scale & 127) == 127 ? 0x7f7f7f7fu : codes;
+                    }
+                }
+            } else {
+                fp4x16_to_e4m3(packed[w], tKrK_fp8(_, _, w), float(scale_e4m3));
+            }
             cute::copy(r2s_wide, tKrK_fp8(_, _, w), tKsK_fp8(_, _, w));
         }
     }

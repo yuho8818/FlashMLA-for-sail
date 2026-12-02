@@ -448,7 +448,7 @@ struct SoftmaxBetweenWarps {
     };
 
 
-  template<bool Split, bool UseTbSync = true, typename Tensor0, typename Tensor1>
+  template<bool Split, bool UseTbSync = true, bool MatchH64Sink = false, typename Tensor0, typename Tensor1>
     __forceinline__ __device__ void normalize_softmax_lse_per_warp(
         Tensor0 &smem_row_sum, Tensor1 &smem_row_scale, float softmax_scale, const float* sink = nullptr,
         float sm_scale_div_log2 = 0, int m_block = 0, int sink_heads = INT_MAX) {
@@ -473,7 +473,16 @@ struct SoftmaxBetweenWarps {
                 int q_row_idx = m_block * kBlockM + (warp_id % AtomLayoutQ) * MMA_ATOM_M + (mi % 2) * 8 + (threadIdx.x % 32 / 4) + (mi / 2) * AtomLayoutQ * MMA_ATOM_M;
                 float attn_sink = q_row_idx < sink_heads ? sink[q_row_idx] * CUDART_L2E_F : -HGGCRT_INF_F;
                 float cur_max = row_max(mi) == -INFINITY ? 0.0f : row_max(mi);
-                scores_scale(mi) = 1.f / (scores_scale(mi) + exp2f(attn_sink - cur_max * sm_scale_div_log2));
+                if constexpr (MatchH64Sink) {
+                    // The M890P H64 direct kernel rounds the maximum product first,
+                    // then fuses the sink multiply and subtraction. Retain that
+                    // order on the 32-head tail to preserve the FP32 output scale.
+                    const float raw_sink = q_row_idx < sink_heads ? sink[q_row_idx] : -HGGCRT_INF_F;
+                    const float delta = fmaf(raw_sink, CUDART_L2E_F, -__fmul_rn(cur_max, sm_scale_div_log2));
+                    scores_scale(mi) = 1.f / (scores_scale(mi) + exp2f(delta));
+                } else {
+                    scores_scale(mi) = 1.f / (scores_scale(mi) + exp2f(attn_sink - cur_max * sm_scale_div_log2));
+                }
             }
             lse(mi) = (sum == 0.f || sum != sum) ? (Split ? -INFINITY : INFINITY) : row_max(mi) * softmax_scale + __logf(sum);
         }

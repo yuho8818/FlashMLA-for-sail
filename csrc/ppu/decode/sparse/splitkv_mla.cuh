@@ -43,7 +43,7 @@ struct is_fused_splitkv_norm<P, std::void_t<decltype(P::kEnableNorm)>>
     : std::bool_constant<is_fused_splitkv<P>::value && P::kEnableNorm> {};
 
 template<typename Kernel_traits, bool IsV41FP8, bool IsExtraFP4, bool CheckKvCapacity = false,
-         bool AbsoluteSplitIndex = false, bool FloatKV = kDefaultV41FloatKv, typename Params>
+         bool AbsoluteSplitIndex = false, bool FloatKV = kDefaultV41FloatKv, bool PackedFp8 = false, typename Params>
 __forceinline__ __device__ void compute_attn_fp8_sparse_splitkv(
     const Params &params, const int batch_id, const int bidh, const int m_block,
     const int n_split_idx, const int n_block_min, const int n_block_max, const bool NoSplit,
@@ -536,7 +536,7 @@ using SmemLayoutKActive = std::conditional_t<Kernel_traits::QKV_FP8,
                     // apply the V4.1 per-32-channel scale but keep the
                     // result in E4M3 -- the QK^T MMA and V-direct both read E4M3,
                     // and dropping the scale made every score ~60x too large.
-                    kvload_gmem.template scale_fp8_inplace(sK_cvt, tKrScale);
+                    kvload_gmem.template scale_fp8_inplace<PackedFp8>(sK_cvt, tKrScale);
                 } else {
                     kvload_gmem.template cvt_fp8_store<!IsExtraFP4 || RegisterFP4, FloatKV>(
                         sK_cvt, sK_cvt, tKrScale);
@@ -549,7 +549,7 @@ using SmemLayoutKActive = std::conditional_t<Kernel_traits::QKV_FP8,
                 // consumers (QK^T MMA, V-direct) then read the extra blocks
                 // exactly like regular e4m3 blocks.
                 if constexpr (Kernel_traits::QKV_FP8) {
-                    fp4load_gmem.cvt_fp4_store_fp8(sK_cvt);
+                    fp4load_gmem.template cvt_fp4_store_fp8<PackedFp8, PackedFp8 && !AbsoluteSplitIndex>(sK_cvt);
                 } else {
                     fp4load_gmem.template cvt_fp4_store<FloatKV && kFusedSplitKV && kBlockM == 64, FloatKV>(sK_cvt);
                 }
@@ -561,7 +561,7 @@ using SmemLayoutKActive = std::conditional_t<Kernel_traits::QKV_FP8,
             // cache row holds K and V as the same 512 E4M3 values, so K and V
             // cannot carry different precisions -- they are one buffer.
             if constexpr (Kernel_traits::QKV_FP8) {
-                kvload_gmem.template scale_fp8_inplace(sK_cvt, tKrScale);
+                kvload_gmem.template scale_fp8_inplace<PackedFp8>(sK_cvt, tKrScale);
             } else {
                 kvload_gmem.template cvt_fp8_store<!IsExtraFP4 || RegisterFP4, FloatKV>(
                     sK_cvt, sK_cvt, tKrScale);
@@ -680,7 +680,8 @@ using SmemLayoutKActive = std::conditional_t<Kernel_traits::QKV_FP8,
 
     if (warp_idx < kNWarps0) {
         if (NoSplit) {
-            softmax.template normalize_softmax_lse_per_warp<false, /*UseTbSync=*/false>(
+            softmax.template normalize_softmax_lse_per_warp<false, /*UseTbSync=*/false,
+                PackedFp8 && !AbsoluteSplitIndex && kBlockM == 32>(
                 smem_row_via_warp, smem_row_scale, params.scale_softmax, params.attn_sink_ptr,
                 params.scale_softmax_log2, h_k_idx, kBlockM == 16 ? params.ngroups : INT_MAX);
         } else {

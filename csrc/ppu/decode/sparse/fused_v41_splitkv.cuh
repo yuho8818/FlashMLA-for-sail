@@ -1411,21 +1411,9 @@ auto fused_decode_splitkv_kernels() {
     };
 }
 
-template<int Heads, bool EnableNorm, bool ExtraFP4, bool PerTokenScale,
-         typename Elem = cutlass::bfloat16_t>
-void launch_fused_decode_splitkv(
+template<int Heads, bool EnableNorm, bool ExtraFP4, bool PerTokenScale>
+FusedSplitKVParams<EnableNorm, PerTokenScale> make_fused_decode_params(
     const Params& params, const SplitKVParams& split) {
-    static_assert(Heads == 8 || Heads == 64 || Heads == 128);
-    TORCH_CHECK(params.mode == FwdMode::Decode && params.h_q == Heads
-        && params.enable_q_norm == EnableNorm && params.extra_fp4 == ExtraFP4);
-    TORCH_CHECK(params.wv_group_size == 8 && params.n_wv_group == Heads / 8);
-    TORCH_CHECK(params.page_block_size > 0 && split.num_sm_parts > 0);
-    TORCH_CHECK(params.stride_q_s_q % 8 == 0 && reinterpret_cast<uintptr_t>(params.q) % 16 == 0);
-    TORCH_CHECK(reinterpret_cast<uintptr_t>(params.out_fp8) % 16 == 0);
-    if (params.s_q == 0) return;
-    const bool has_extra = params.extra_kv != nullptr && params.extra_topk > 0;
-    if (has_extra) TORCH_CHECK(params.extra_page_block_size > 0);
-
     FusedSplitKVParams<EnableNorm, PerTokenScale> p{};
     p.b = params.s_q;
     p.q_orig = 1;
@@ -1451,7 +1439,7 @@ void launch_fused_decode_splitkv(
     p.page_block_size = params.page_block_size;
     p.num_blocks = params.num_blocks;
     p.topk = params.topk;
-    if (has_extra) {
+    if (params.extra_kv && params.extra_topk > 0) {
         p.extra_k_ptr = const_cast<void*>(params.extra_kv);
         p.extra_indices_ptr = const_cast<int*>(params.extra_indices);
         p.extra_topk_len_ptr = const_cast<int*>(params.extra_topk_length);
@@ -1482,6 +1470,26 @@ void launch_fused_decode_splitkv(
     p.stride_out_sf_token = params.stride_out_sf_token;
     p.stride_q_token = params.stride_q_s_q;
     p.real_heads = Heads;
+
+    return p;
+}
+
+template<int Heads, bool EnableNorm, bool ExtraFP4, bool PerTokenScale,
+         typename Elem = cutlass::bfloat16_t>
+void launch_fused_decode_splitkv(
+    const Params& params, const SplitKVParams& split) {
+    static_assert(Heads == 8 || Heads == 64 || Heads == 128);
+    TORCH_CHECK(params.mode == FwdMode::Decode && params.h_q == Heads
+        && params.enable_q_norm == EnableNorm && params.extra_fp4 == ExtraFP4);
+    TORCH_CHECK(params.wv_group_size == 8 && params.n_wv_group == Heads / 8);
+    TORCH_CHECK(params.page_block_size > 0 && split.num_sm_parts > 0);
+    TORCH_CHECK(params.stride_q_s_q % 8 == 0 && reinterpret_cast<uintptr_t>(params.q) % 16 == 0);
+    TORCH_CHECK(reinterpret_cast<uintptr_t>(params.out_fp8) % 16 == 0);
+    if (params.s_q == 0) return;
+    const bool has_extra = params.extra_kv != nullptr && params.extra_topk > 0;
+    if (has_extra) TORCH_CHECK(params.extra_page_block_size > 0);
+
+    auto p = make_fused_decode_params<Heads, EnableNorm, ExtraFP4, PerTokenScale>(params, split);
 
     IS_PAGE_POWER2(p.page_block_size, p.extra_page_block_size, [&] {
         using KT = splitkv::Traits<Heads, kPagePow2, Elem>;

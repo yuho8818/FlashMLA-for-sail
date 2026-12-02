@@ -2963,6 +2963,11 @@ __forceinline__ __device__ void compute_K_addr_bf16(
         constexpr int kPageShift = USE_EXTRA ? 6 : (kPackedMain<T> == 256 ? 8 : 7);
         const unsigned int page_count = USE_EXTRA ? params.extra_num_blocks : params.num_blocks;
         meta_valid = static_cast<unsigned int>(t_idx) < (page_count << kPageShift);
+    } else if constexpr (kHs64FusedDirectQueries<T>) {
+        // Both direct pools have power-of-two pages. Check the page before
+        // encoding its address, including when narrow offsets are selected.
+        const int pages = USE_EXTRA ? params.extra_num_blocks : params.num_blocks;
+        meta_valid = t_idx >= 0 && (t_idx >> (__ffs(page_block_size) - 1)) < pages;
     } else if constexpr (kHs64LegacyInt8<T>) {
         meta_valid = static_cast<unsigned>(t_idx) <
                      static_cast<unsigned>(params.num_blocks) * T::kLegacyInt8PageSize;
