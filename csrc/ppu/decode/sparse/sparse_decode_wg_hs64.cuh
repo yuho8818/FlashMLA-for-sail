@@ -4897,8 +4897,9 @@ __forceinline__ __device__ void wg0_subroutine(
     }
 
     // Issue rO0 += rPb @ sV0L
-    wg0_scale0_rO0<T>(
-        rO0, sScale0, idx_in_warpgroup, &wg0_softmax_sums, rL);
+    if constexpr (!kSplitEvenFp4<T>) {
+        wg0_scale0_rO0<T>(rO0, sScale0, idx_in_warpgroup, &wg0_softmax_sums, rL);
+    }
 
     if constexpr (T::kIsCrossCut) {
         // (4,2) layout: each N-warp only has 16/32 P columns, localP broken.
@@ -4929,6 +4930,10 @@ __forceinline__ __device__ void wg0_subroutine(
                 reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(next_high_base)),
                 reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(scale_scratch)),
                 idx_in_warpgroup, use_extra, precomp_ptr0, precomp_valid0, pre_token_idx);
+        }
+        if constexpr (kSplitEvenFp4<T>) {
+            static_assert(T::kIsCrossCut && T::kQuantizedCache);
+            wg0_scale0_rO0<T>(rO0, sScale0, idx_in_warpgroup, &wg0_softmax_sums, rL);
         }
         warpgroup_cooperative_pv_gemm_remoteP<T>(
             sP0, sV0L, rO0, idx_in_warpgroup, wg_idx, Hs64NoPvPrimedWork{},
