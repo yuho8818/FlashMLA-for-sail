@@ -279,7 +279,7 @@ inline constexpr bool kHs64LocalOddLow =
 // Each lane reads its partner N-warp's maximum after the existing shared
 // exchange, avoiding the lane-leader load and broadcast on these paths.
 template <typename T>
-inline constexpr bool kHs64DirectPeerMax =
+inline constexpr bool kHs64DirectPeerMax = kSplitEvenFp4<T> ||
     ((kHs64PrefillGroupedQueries<T> && !T::kMultiPrefillHeadTiles) ||
      (!Hs64HasFusedHooks<T>::value && !T::kIsPrefill && T::kArch == 89 && T::kHeadDim == 576));
 
