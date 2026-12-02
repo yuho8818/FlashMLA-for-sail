@@ -145,6 +145,15 @@ struct FlatFp8Params : DirectFp8Params {
     }
 };
 
+struct PackedScaleParams : FlatFp8Params {
+    static constexpr bool per_token_scale = false;
+    template<typename KT, typename AccO, typename Softmax>
+    static __forceinline__ __device__ void store_output(const PackedScaleParams& p, int token, int tile,
+        char* smem, AccO& acc, Softmax& softmax) {
+        splitkv::store_output<KT>(p, token, tile, smem, acc, softmax);
+    }
+};
+
 struct HalfHeadParams : FlatFp8Params {
     template<class KT, class AccO, class Softmax>
     static __forceinline__ __device__ void store_output(const HalfHeadParams& p, int token, int tile,
@@ -161,10 +170,17 @@ using Fp8KT = splitkv::Traits<64, true, cutlass::float_e4m3_t>;
 using Head32KT = Flash_fwd_kernel_traits<512, 32, 64, 16, true, false, cutlass::float_e4m3_t,
     512, true, false, 2, 1, 64, 2, 8, true>;
 
-template<class KT, class P>
+template<class KT, bool CheckMainOnly = false, class P>
 __forceinline__ __device__ void compute_fp8_row(const P& p, int row, int head_tile) {
     const int main = p.topk_len_ptr ? max(0, min(128, p.topk_len_ptr[row])) : 128;
     const int extra = p.extra_topk_len_ptr ? max(0, min(512, p.extra_topk_len_ptr[row])) : 512;
+    if constexpr (CheckMainOnly) {
+        if (main == 128 && extra == 0) {
+            flash::compute_attn_fp8_sparse_splitkv<KT, true, false, false, false, true, true>(
+                p, row, 0, head_tile, 0, 0, 2, true, 128, 2, 0);
+            return;
+        }
+    }
     if (main == 128 && extra == 512) {
         flash::compute_attn_fp8_sparse_splitkv<KT, true, true, false, false, true, true>(
             p, row, 0, head_tile, 0, 0, 10, true, 128, 2, 512);
@@ -184,6 +200,28 @@ fused_decode_h64_fp8_tail_heads(__grid_constant__ const HalfHeadParams p, int le
         compute_fp8_row<Head32KT>(p, leading + (id - leading) / 2, (id - leading) % 2);
     }
 #endif
+}
+
+template<class P, bool FixedFull>
+__global__ void __launch_bounds__(512, 1, 1)
+fused_decode_h64_fp8_row_kernel(__grid_constant__ const P p) {
+#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
+    if constexpr (FixedFull) {
+        flash::compute_attn_fp8_sparse_splitkv<Fp8KT, true, true, false, false, true, true>(
+            p, blockIdx.x, 0, 0, 0, 0, 10, true, 128, 2, 512);
+    } else {
+        compute_fp8_row<Fp8KT, true>(p, blockIdx.x, 0);
+    }
+#endif
+}
+
+// Missing lengths imply the physical widths for every row. Device-provided
+// lengths can change between graph replays, so evaluate those inside the CTA.
+template<class P>
+auto select_fp8_row_kernel(const Params& params) {
+    return !params.topk_length && !params.extra_topk_length
+        ? fused_decode_h64_fp8_row_kernel<P, true>
+        : fused_decode_h64_fp8_row_kernel<P, false>;
 }
 
 template<bool Split>
@@ -236,7 +274,10 @@ void launch_fp8_core(const Params& params, const SplitKVParams& split) {
             return;
         }
     }
-    auto kernel = fused_decode_h64_fp8_direct_kernel<Split>;
+    auto kernel = [&] {
+        if constexpr (Split) return fused_decode_h64_fp8_direct_kernel<true>;
+        else return select_fp8_row_kernel<FlatFp8Params>(params);
+    }();
     C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
     const int grid = Split ? std::min(split.num_sm_parts, 10 * params.s_q) : params.s_q;
     kernel<<<grid, 512, bytes, params.stream>>>(p);
@@ -244,7 +285,20 @@ void launch_fp8_core(const Params& params, const SplitKVParams& split) {
 }
 
 void run_fused_decode_h64_fp8_direct(const Params& params) {
-    launch_fp8_core<false>(params, {});
+    if (params.per_token_scale) {
+        launch_fp8_core<false>(params, {});
+        return;
+    }
+    PackedScaleParams p{};
+    static_cast<FusedSplitKVParams<false, true>&>(p) =
+        make_fused_decode_params<64, false, true, true>(params, {});
+    p.num_blocks = int64_t(params.num_blocks) * params.page_block_size;
+    p.extra_num_blocks = int64_t(params.extra_num_blocks) * params.extra_page_block_size;
+    constexpr size_t bytes = splitkv::kSmemBytesRequired<Fp8KT>() + 64 * 2 * sizeof(int);
+    auto kernel = select_fp8_row_kernel<PackedScaleParams>(params);
+    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+    kernel<<<params.s_q, 512, bytes, params.stream>>>(p);
+    CHECK_CUDA_KERNEL_LAUNCH();
 }
 
 void run_fused_decode_h64_fp8_split(const Params& params, const SplitKVParams& split) {

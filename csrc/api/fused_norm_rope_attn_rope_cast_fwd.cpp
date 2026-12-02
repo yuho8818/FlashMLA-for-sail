@@ -202,6 +202,19 @@ template<int Heads, bool EnableNorm, bool ExtraFP4>
 void launch_fused_decode_splitkv(const Params& raw, const at::Tensor& q) {
     Params p = raw;
     const int sm_count = logical_sm_count();
+    const bool native_h64 = Heads == 64 && !EnableNorm && ExtraFP4 &&
+        p.arch == 89 && sm_count == 39 && p.output_format == OutputFormat::FP8 &&
+        p.topk == 128 && p.extra_topk == 512 && p.num_blocks > 0 && p.extra_num_blocks > 0 &&
+        (p.page_block_size & (p.page_block_size - 1)) == 0 &&
+        (p.extra_page_block_size & (p.extra_page_block_size - 1)) == 0 &&
+        p.stride_kv_s_kv == int64_t(p.page_block_size) * 528 &&
+        p.stride_extra_kv_block == int64_t(p.extra_page_block_size) * 288 &&
+        reinterpret_cast<uintptr_t>(p.kv) % 16 == 0 && reinterpret_cast<uintptr_t>(p.extra_kv) % 16 == 0 &&
+        reinterpret_cast<uintptr_t>(p.q) % 16 == 0 && p.stride_q_s_q % 8 == 0;
+    if (native_h64 && p.fp8_compute && !p.per_token_scale) {
+        fused::core_attn::run_fused_decode_h64_fp8_direct(p);
+        return;
+    }
     if constexpr (Heads == 64) {
         constexpr int extra_bytes = ExtraFP4 ? 288 : 528;
         const auto aligned = [](const void* ptr) { return reinterpret_cast<uintptr_t>(ptr) % 16 == 0; };
@@ -228,15 +241,6 @@ void launch_fused_decode_splitkv(const Params& raw, const at::Tensor& q) {
             return;
         }
     }
-    const bool native_h64 = Heads == 64 && !EnableNorm && ExtraFP4 &&
-        p.arch == 89 && sm_count == 39 && p.per_token_scale &&
-        p.topk == 128 && p.extra_topk == 512 && p.num_blocks > 0 && p.extra_num_blocks > 0 &&
-        (p.page_block_size & (p.page_block_size - 1)) == 0 &&
-        (p.extra_page_block_size & (p.extra_page_block_size - 1)) == 0 &&
-        p.stride_kv_s_kv == int64_t(p.page_block_size) * 528 &&
-        p.stride_extra_kv_block == int64_t(p.extra_page_block_size) * 288 &&
-        reinterpret_cast<uintptr_t>(p.kv) % 16 == 0 && reinterpret_cast<uintptr_t>(p.extra_kv) % 16 == 0 &&
-        reinterpret_cast<uintptr_t>(p.q) % 16 == 0 && p.stride_q_s_q % 8 == 0;
     if (native_h64 && p.fp8_compute) {
         if (p.s_q >= 8) {
             fused::core_attn::run_fused_decode_h64_fp8_direct(p);
@@ -384,7 +388,7 @@ void launch_fused_decode_splitkv(const Params& raw, const at::Tensor& q) {
     meta.extra_topk = p.extra_topk;
     meta.topk_length = const_cast<int*>(p.topk_length);
     meta.extra_topk_length = const_cast<int*>(p.extra_topk_length);
-    const bool small_bf16 = native_h64 && !p.fp8_compute && p.s_q < 8;
+    const bool small_bf16 = native_h64 && p.per_token_scale && !p.fp8_compute && p.s_q < 8;
     if (fused_lengths || complete_queries || small_bf16) {
         int* clamped_main = nullptr;
         int* clamped_extra = nullptr;
