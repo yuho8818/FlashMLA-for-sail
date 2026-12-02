@@ -22,6 +22,12 @@ struct FusedHs64PackedTraits
 
 namespace flashmla::dsa::hs64 {
 
+// Only full extra-tile transitions in the complete-query H64 packed kernel.
+template<bool FloatKV>
+inline constexpr bool kSplitEvenFp4<Hs64PackedExtraStep<
+    fused_norm_rope_attn_rope_cast_fwd::core_attn::FusedHs64PackedTraits<
+        false, true, 128, Hs64Worklist::Single, 89, FloatKV, false>>> = true;
+
 template<bool Norm, bool ExtraFP4, int MainCapacity, Hs64Worklist Worklist, int Arch, bool FloatKV, bool PerTokenScale>
 inline constexpr int kPackedMain<fused_norm_rope_attn_rope_cast_fwd::core_attn::FusedHs64PackedTraits<Norm, ExtraFP4, MainCapacity, Worklist, Arch, FloatKV, PerTokenScale>> = MainCapacity;
 

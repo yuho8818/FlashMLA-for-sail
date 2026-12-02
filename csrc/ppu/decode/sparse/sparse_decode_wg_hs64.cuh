@@ -135,6 +135,7 @@ template<typename T> struct Hs64PackedExtraStep : T {};
 template<typename T> inline constexpr int kPackedMain<Hs64PackedExtraStep<T>> = kPackedMain<T>;
 template<typename T> inline constexpr bool kPackedExtraStep = false;
 template<typename T> inline constexpr bool kPackedExtraStep<Hs64PackedExtraStep<T>> = true;
+template<typename T> inline constexpr bool kSplitEvenFp4 = false;
 
 using namespace cute;
 
@@ -3965,6 +3966,42 @@ __forceinline__ __device__ void hs64_finish_v41_fp4_even(
     __pipeline_commit();
 }
 
+// The low half feeds the next QK first. Keep the packed high half intact
+// while WG0 uses the old odd V and releases its readers to WG1.
+template<bool High, typename T, typename TensorDst>
+__forceinline__ __device__ void hs64_finish_even_fp4_half(
+    uint8_t* stage, TensorDst& dst, int tidx, bool (&valid)[T::kGmemPasses]) {
+    static_assert(T::kArch == 89 && T::kGmemPasses == 2 && T::kGmemThrPerTok == 8);
+    constexpr int first = High ? 4 : 0;
+    const int pass = (tidx >> 2) & 1;
+    const int wide = tidx & 3;
+    const int row = tidx >> 3;
+    const int token = row + pass * T::kGmemTokPerPass;
+    const int data_offset = pass * 4096 + (row >> 4) * 8192 + (row & 15) * 256 + first * 32;
+    if constexpr (!High) {
+        __pipeline_wait_prior(0);
+        hs64_shared_exchange_sync<T>(6, 256);
+    }
+    uint64_t packed[4];
+    #pragma unroll
+    for (int i = 0; i < 4; ++i)
+        packed[i] = hs64_load_quant_shared_u64(stage + data_offset + i * 32 + wide * 8);
+    const uint4 scales = hs64_load_quant_shared_u128(stage + 16384 + pass * 4096 + row * 32 + first * 4);
+    const uint32_t words[4] = {scales.x, scales.y, scales.z, scales.w};
+    // The expanded high half aliases the raw packet. All owners must read
+    // their remaining words and scales before anyone overwrites that bank.
+    if constexpr (High) hs64_shared_exchange_sync<T>(6, 256);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        hs64_store_v41_fp4_tile<T, High>(dst, token, wide * 2, first + i, i,
+            packed[i], static_cast<uint8_t>(words[i] >> (wide * 8)), valid[pass]);
+    }
+    if constexpr (High) {
+        hs64_shared_exchange_sync<T>(6, 256);
+        __pipeline_commit();
+    }
+}
+
 // D512 FP8 even staging; raw Q4 is register-cached before CTA bar1.
 template<typename T>
 __forceinline__ __device__ void hs64_stage_v41_fp8_even(
@@ -4982,9 +5019,13 @@ __forceinline__ __device__ void wg0_subroutine(
                 next_high_base, (typename T::SmemLayoutKHigh4){});
             if constexpr (T::kV41FP8 && T::kExtraFP4) {
                 if (ori_block_max >= 0 && nxt_block0 >= ori_block_max) {
-                    hs64_finish_v41_fp4_even<T>(
-                        reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(next_high_base)),
-                        cur_sK0, next_sK0_high4, idx_in_warpgroup, precomp_valid0);
+                    auto* stage = reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(next_high_base));
+                    if constexpr (kSplitEvenFp4<T>) {
+                        hs64_finish_even_fp4_half<false, T>(stage, cur_sK0, idx_in_warpgroup, precomp_valid0);
+                    } else {
+                        hs64_finish_v41_fp4_even<T>(stage, cur_sK0, next_sK0_high4,
+                            idx_in_warpgroup, precomp_valid0);
+                    }
                     hs64_prefetch_next_indices<NEXT_EXTRA, T>(params, batch_idx,
                         idx_in_warpgroup, ori_block_max, pre_token_idx,
                         nxt_block0 + 2, end_block_idx);
@@ -5099,6 +5140,16 @@ __forceinline__ __device__ void wg0_subroutine(
             // Publish old buf1-low reader completion, not K0 copy completion.
             // WG1 waits for all 256 readers before overwriting this low half.
             __ppu_barrier_arrive(4, T::NUM_THREADS, 15u);
+        }
+        if constexpr (kSplitEvenFp4<T> && !IS_BLK1_LAST) {
+            // Bar4 has released WG0's old odd-low readers. WG1 can now
+            // supply the next odd low half alongside this even high half.
+            auto scratch = hs64_even_high_scratch<T>(sQ);
+            auto tile4 = local_tile(cur_sK0, Shape<Int<T::kBlockN>, _64>{}, Coord<_0, Int<4>>{});
+            auto bank = even_high_in_scratch ? tile4.data() : scratch;
+            auto high = make_tensor(bank, typename T::SmemLayoutKHigh4{});
+            hs64_finish_even_fp4_half<true, T>(reinterpret_cast<uint8_t*>(cute::raw_pointer_cast(bank)),
+                high, idx_in_warpgroup, precomp_valid0);
         }
         if constexpr (T::kIsCrossCut && (!T::kQuantizedCache || T::kExtraFP4)) {
             // The following low-half reload writes the same buf1 image that

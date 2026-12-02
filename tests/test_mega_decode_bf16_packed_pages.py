@@ -60,3 +60,51 @@ def test_bf16_packed_64_128_pages():
     extra_len.fill_(512)
     graph.replay()
     check(captured, [1.] * 4, [0.] * 4)
+
+
+@torch.inference_mode()
+def test_bf16_packed_fp4_tile_handoff():
+    if not torch.cuda.is_available() or "M890" not in torch.cuda.get_device_name():
+        raise SkipTest("requires M890P BF16 decode")
+    from flash_mla.fused_norm_rope_attn_rope_cast import decode
+
+    device = "cuda"
+    rows = 64
+    q = torch.zeros((rows, 64, 512), dtype=torch.bfloat16, device=device)
+    pos = torch.zeros(rows, dtype=torch.int32, device=device)
+    rope = torch.zeros((1, 64), dtype=torch.float32, device=device)
+    rope[:, :32] = 1
+    sink = torch.zeros(64, dtype=torch.float32, device=device)
+    main = torch.zeros((1, 64, 1, 528), dtype=torch.uint8, device=device)
+    extra = torch.zeros((1, 128, 1, 288), dtype=torch.uint8, device=device)
+    indices = torch.full((rows, 128), -1, dtype=torch.int32, device=device)
+    extra_indices = torch.full((rows, 512), -1, dtype=torch.int32, device=device)
+
+    # Distinguish the two halves and each successive tile. Select one token
+    # per 64 indices. Zero queries give each selected token unit weight.
+    tiles = torch.arange(8, device=device)
+    high = (torch.arange(256, device=device) >= 128).int()
+    nibbles = (tiles[:, None] + high[None, :] * 3) % 8
+    extra[0, :8, 0, :256] = (nibbles * 17).byte()
+    extra[0, :8, 0, 256:] = 0x38
+    extra_indices[:, ::64] = tiles.int()
+    counts = torch.tensor([0, 1, 3, 7, 8], device=device)[torch.arange(rows, device=device) % 5]
+    codes, scales, lse = decode(
+        False, 1e-4, pos, False, 64, rope, 8, 32, True, True, True,
+        q, main, indices, 1., attn_sink=sink, extra_k_cache=extra,
+        extra_indices_in_kvcache=extra_indices, extra_topk_length=(counts * 64).int(),
+        fp8_compute=False,
+    )
+    palette = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6.], dtype=torch.float32, device=device)
+    values = palette[nibbles.long()].repeat_interleave(2, dim=1)
+    selected = (tiles[None, :] < counts[:, None]).float()
+    reference = ((selected @ values) / (counts[:, None] + 1)).bfloat16().float()
+    reference = reference.reshape(rows, 1, 16, 32).expand(-1, 64, -1, -1)
+    exponent = (reference.abs().amax(-1).clamp_min(1e-4) / 448).log2().ceil()
+    expected_codes = (reference / exponent.exp2().unsqueeze(-1)).to(torch.float8_e4m3fn)
+    expected_codes = expected_codes.reshape(rows, 8, 8, 16, 32).transpose(2, 3).reshape_as(codes)
+    expected_scales = (exponent + 127).byte().reshape(rows, 8, 8, 16).transpose(2, 3)
+    assert torch.equal(codes.view(torch.uint8), expected_codes.view(torch.uint8))
+    assert torch.equal(scales.contiguous().view(torch.uint8), expected_scales.reshape(rows, 8, 128))
+    expected_lse = counts.float().log().masked_fill(counts == 0, math.inf)
+    torch.testing.assert_close(lse, expected_lse[:, None].expand_as(lse), atol=1e-6, rtol=0)
