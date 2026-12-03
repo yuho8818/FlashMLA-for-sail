@@ -59,6 +59,18 @@ python -m pip install setuptools setuptools-scm
 python setup.py install
 ```
 
+## BF16 fused decode on M890P
+
+Set `FLASH_MLA_BF16_DECODE_BOUNDED_SOFTMAX=1` before the first decode to try a
+fixed softmax exponent on the five-in-one H64/D512 kernel. It applies to 256
+flattened queries with Q norm off, /32 output scales, implicit 128+512 lengths,
+and tightly packed FP8/FP4 caches with 64/128 tokens per page. Both QK and PV
+use BF16 MMA. A query with an out-of-range base-2 score (absolute value at
+least 32) or a non-finite LSE is recomputed in the same CTA with online
+softmax. Replay can approach the cost of a second attention pass. The default
+uses online softmax. As in other BF16 softmax schedules, rounding probabilities
+before PV can change output codes relative to the default.
+
 ## Sparse quantized attention on PPU0015
 
 `flash_mla_with_kvcache` selects native computation for a `float8_e4m3fn`

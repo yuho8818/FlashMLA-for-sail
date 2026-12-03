@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "sparse/fused_v41_hs64.cuh"
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
@@ -23,6 +24,9 @@ struct FusedHs64CheckedPackedTraits : FusedHs64PackedTraits<
     false, true, 128, flashmla::dsa::hs64::Hs64Worklist::Single, 89, FloatKV, false> {};
 
 template<bool FloatKV>
+struct FusedHs64BoundedSoftmaxTraits : FusedHs64PackedTraits<
+    false, true, 128, flashmla::dsa::hs64::Hs64Worklist::Single, 89, FloatKV, false> {};
+template<bool FloatKV>
 struct FusedHs64SplitProbabilityTraits : FusedHs64PackedTraits<
     false, true, 128, flashmla::dsa::hs64::Hs64Worklist::Single, 89, FloatKV, false> {};
 
@@ -38,6 +42,13 @@ template<bool FloatKV> inline constexpr Hs64Worklist kWorklist<Hs64CheckedRows<F
 template<bool FloatKV> inline constexpr bool kHs64Wg1DirectPeerMax<Hs64CheckedRows<FloatKV>> = true;
 template<bool FloatKV> inline constexpr bool kSplitEvenFp4<Hs64PackedExtraStep<Hs64CheckedRows<FloatKV>>> = true;
 
+template<bool FloatKV>
+using BoundedSoftmax = fused_norm_rope_attn_rope_cast_fwd::core_attn::FusedHs64BoundedSoftmaxTraits<FloatKV>;
+template<bool F> inline constexpr int kPackedMain<BoundedSoftmax<F>> = 128;
+template<bool F> inline constexpr Hs64Worklist kWorklist<BoundedSoftmax<F>> = Hs64Worklist::Single;
+template<bool F> inline constexpr bool kHs64Wg1DirectPeerMax<BoundedSoftmax<F>> = true;
+template<bool F> inline constexpr bool kSplitEvenFp4<Hs64PackedExtraStep<BoundedSoftmax<F>>> = true;
+template<bool F> inline constexpr bool kHs64BoundedSoftmax<BoundedSoftmax<F>> = true;
 template<bool FloatKV>
 using Hs64SplitProbability = fused_norm_rope_attn_rope_cast_fwd::core_attn::FusedHs64SplitProbabilityTraits<FloatKV>;
 template<bool FloatKV> inline constexpr int kPackedMain<Hs64SplitProbability<FloatKV>> = 128;
@@ -90,6 +101,34 @@ fused_norm_rope_attn_rope_cast_decode_hs64_wi_kernel(
 #endif
 }
 
+template<typename Bounded, typename Stable>
+__global__ void __launch_bounds__(512, 1, 1)
+fused_hs64_bounded_softmax_decode_kernel(typename Stable::FusedParams params) {
+#if ACOMPUTE_VERSION >= 10500
+    params.q_orig = 1;
+    params.seqlen_q = params.ngroups = Stable::kBlockM;
+    params.h = 1;
+    params.topk = 128;
+    params.extra_topk = 512;
+    flashmla::dsa::hs64::hs64_attention<Bounded, true>(params);
+    __syncthreads();
+
+    // Reuse retired dynamic shared memory. The attention body occupies 256 KiB.
+    extern __shared__ char wksp_buf[];
+    volatile unsigned* vote = reinterpret_cast<volatile unsigned*>(wksp_buf);
+    if (threadIdx.x < Stable::kBlockM) {
+        const float* row_lse = static_cast<const float*>(params.softmax_lse_ptr) + blockIdx.z * Stable::kBlockM;
+        const bool nonfinite = (__float_as_uint(row_lse[threadIdx.x]) & 0x7fffffffu) >= 0x7f800000u;
+        const unsigned any_nonfinite = __any_sync(0xffffffffu, nonfinite);
+        if ((threadIdx.x & 31) == 0) vote[threadIdx.x / 32] = any_nonfinite;
+    }
+    __syncthreads();
+    const bool replay = vote[0] || vote[1];
+    __syncthreads();  // All readers must retire before the stable body reuses shared memory.
+    if (replay) flashmla::dsa::hs64::hs64_attention<Stable, true>(params);
+#endif
+}
+
 template<typename T>
 static void launch_fused_hs64_wi(
     const typename T::FusedParams& params, int grid_rows, hggcStream_t stream) {
@@ -116,6 +155,22 @@ static void launch_fused_hs64_packed(const FusedHs64Params<PerTokenScale>& param
             params.k_batch_stride == 64 * 528 && params.extra_k_batch_stride == 128 * 288;
         if (measured_layout && params.topk == 128 && params.extra_topk == 512 &&
             !params.topk_len_ptr && !params.extra_topk_len_ptr) {
+            if (params.b == 256) {
+                static const bool use_bounded_softmax = [] {
+                    const char* value = std::getenv("FLASH_MLA_BF16_DECODE_BOUNDED_SOFTMAX");
+                    return value && value[0] == '1' && value[1] == '\0';
+                }();
+                if (use_bounded_softmax) {
+                    using Bounded = FusedHs64BoundedSoftmaxTraits<FloatKV>;
+                    constexpr size_t bytes = sizeof(typename T::SharedMemoryPlan);
+                    static_assert(sizeof(typename Bounded::SharedMemoryPlan) == bytes);
+                    auto kernel = &fused_hs64_bounded_softmax_decode_kernel<Bounded, T>;
+                    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, bytes));
+                    kernel<<<dim3(1, 1, grid_rows), T::NUM_THREADS, bytes, stream>>>(params);
+                    CHECK_CUDA_KERNEL_LAUNCH();
+                    return;
+                }
+            }
             if (params.b == 128) {
                 launch_fused_hs64_wi<FusedHs64SplitProbabilityTraits<FloatKV>>(params, grid_rows, stream);
                 return;

@@ -153,6 +153,8 @@ __device__ __forceinline__ typename T::kv_offset_t* hs64_precomputed_row_offsets
 template<typename T> inline constexpr bool kPackedExtraStep = false;
 template<typename T> inline constexpr bool kPackedExtraStep<Hs64PackedExtraStep<T>> = true;
 template<typename T> inline constexpr bool kSplitEvenFp4 = false;
+template<typename T> inline constexpr bool kHs64BoundedSoftmax = false;
+template<typename T> inline constexpr bool kHs64BoundedSoftmax<Hs64PackedExtraStep<T>> = kHs64BoundedSoftmax<T>;
 template<typename T> inline constexpr bool kSplitLocalProbabilityGroup = false;
 
 using namespace cute;
@@ -1527,6 +1529,52 @@ __forceinline__ __device__ void warpgroup_cooperative_pv_gemm_remoteP(
     gemm(rO, thr_mma_sP, thr_mma_sKV_half, tiled_mma);
 }
 
+// With all scaled logits in (-32, 32), a single base-2 exponent reference
+// keeps every valid probability normal in BF16. A non-finite denominator
+// requests stable recomputation of the entire query, including sink and LSE.
+inline constexpr float kHs64LogitBound = 32.0f;
+
+template<typename T, typename Scores, typename Packed, typename ValidIndices>
+__device__ __forceinline__ Wg0SoftmaxSums hs64_bounded_probabilities(
+    Scores& scores, Packed& packed, const ValidIndices& indices, int valid_buf,
+    int tid, float scale_log2) {
+    static_assert(T::kIsCrossCut && T::kUsePv2x4 && T::kBlockN == 64);
+    static_assert(decltype(size(scores))::value == 16);
+    const int n_warp = (tid / 32) / T::kAtomLayoutM;
+    int valid[8];
+    CUTLASS_PRAGMA_UNROLL
+    for (int group = 0; group < 4; ++group) {
+        const int col = (group / 2) * 32 + n_warp * 16 + (group % 2) * 8 +
+                        (tid % 4) * T::kScoreLaneStride;
+        hs64_load_valid_pair<T>(indices, valid_buf, col, valid[2 * group], valid[2 * group + 1]);
+    }
+    float sums[2]{};
+    CUTLASS_PRAGMA_UNROLL
+    for (int row = 0; row < 2; ++row) {
+        unsigned exponent_bits = 0;
+        CUTLASS_PRAGMA_UNROLL
+        for (int group = 0; group < 4; ++group) {
+            float prob[2];
+            CUTLASS_PRAGMA_UNROLL
+            for (int j = 0; j < 2; ++j) {
+                const int i = 4 * group + 2 * row + j;
+                const float reduced = hs64_acc<T>(scores, i) * (scale_log2 * (2.0f / kHs64LogitBound));
+                // The high exponent bit is set for |reduced| >= 2, Inf and NaN.
+                // Counting a masked slot here can only request an extra replay.
+                exponent_bits |= __float_as_uint(reduced);
+                prob[j] = valid[2 * group + j]
+                    ? exp2f(fmaf(reduced, 0.5f * kHs64LogitBound, -kHs64LogitBound))
+                    : 0.0f;
+                hs64_acc<T>(scores, i) = prob[j];
+                hs64_acc<T>(packed, i) = typename T::InputT(prob[j]);
+            }
+            sums[row] += prob[0] + prob[1];
+        }
+        if (exponent_bits & 0x40000000u) sums[row] = INFINITY;
+    }
+    return Wg0SoftmaxSums{sums[0], sums[1]};
+}
+
 template <
     typename T,
     bool DO_OOB_FILLING,
@@ -1550,6 +1598,10 @@ __forceinline__ __device__ Wg0SoftmaxSums wg0_bunch_0(
     int valid_indices_buf,
     float* smem_cross_n_reduction)
 {
+    if constexpr (kHs64BoundedSoftmax<T>) {
+        return hs64_bounded_probabilities<T>(rP0, rPb, smem_valid_indices, valid_indices_buf,
+                                             idx_in_warpgroup, scale_softmax_log2);
+    }
     Wg0SoftmaxSums sums;
     // D576 accumulates rL independently in both N-warps. Read both old row
     // maxima before either N-warp can publish an update; the existing cross-N
@@ -1934,6 +1986,14 @@ __forceinline__ __device__ auto wg1_bunch_0(
     float* smem_cross_n_reduction,
     float r_cur_max_in[2] = nullptr)  // if non-null, skip mask+max (pre-computed)
 {
+    if constexpr (kHs64BoundedSoftmax<T>) {
+        Wg0SoftmaxSums sums{};
+        if constexpr (!IS_BLK0_LAST) {
+            sums = hs64_bounded_probabilities<T>(rP1, rP1b, smem_valid_indices, valid_indices_buf,
+                                                 idx_in_warpgroup, scale_softmax_log2);
+        }
+        return Wg1ScaleCache{1.0f, 1.0f, sums.row0, sums.row1};
+    }
     Wg1ScaleCache cache;
     const bool is_primary_n_warp =
         (idx_in_warpgroup / 32) < T::kAtomLayoutM;
@@ -2695,6 +2755,11 @@ __forceinline__ __device__ void wg0_scale0_rO0(
     Wg0SoftmaxSums const *sums = nullptr,
     float rL[2] = nullptr
 ) {
+    if constexpr (kHs64BoundedSoftmax<T>) {
+        rL[0] += sums->row0;
+        rL[1] += sums->row1;
+        return;
+    }
     if constexpr (T::kUsePv2x4) {
         Wg0ScaleFactors factors;
         scale_rO_pv_one<T>(rO0, sScale0, idx_in_warpgroup, &factors);
@@ -4998,9 +5063,8 @@ __forceinline__ __device__ void wg0_subroutine(
     // sScale1Ready also signals sP1 is ready (WG1 saves sP1 before arriving)
     { hs64_shared_exchange_sync<T>(2, T::NUM_THREADS); }  // sScale1Ready
 
-    if constexpr (!IS_BLK0_LAST && T::kUsePv2x4) {
-        scale_rO_pv_one<T>(
-            rO0, sScale1, idx_in_warpgroup, &early_scale_factors);
+    if constexpr (!IS_BLK0_LAST && T::kUsePv2x4 && !kHs64BoundedSoftmax<T>) {
+        scale_rO_pv_one<T>(rO0, sScale1, idx_in_warpgroup, &early_scale_factors);
     }
 
     auto p_store_addresses = [&]() {
@@ -5016,10 +5080,15 @@ __forceinline__ __device__ void wg0_subroutine(
         // WG1 consumes new P0 only after the unchanged bar3 rendezvous.
         // Publishing P0 here ends the old score/BF16 fragment live ranges
         // before the register-intensive quantized KV conversion.
-        wg0_scale_factors = wg0_scale_rP0<T>(
-            sScale1, rP0, rPb, idx_in_warpgroup,
-            T::kUsePv2x4 && !IS_BLK0_LAST ? &early_scale_factors : nullptr);
-        save_rP0_to_sP<T>(rPb, sP0, idx_in_warpgroup);
+        if constexpr (kHs64BoundedSoftmax<T>) {
+            // The unscaled P0 already in shared memory is also the remote operand.
+            wg0_scale_factors = {1.0f, 1.0f};
+        } else {
+            wg0_scale_factors = wg0_scale_rP0<T>(
+                sScale1, rP0, rPb, idx_in_warpgroup,
+                T::kUsePv2x4 && !IS_BLK0_LAST ? &early_scale_factors : nullptr);
+            save_rP0_to_sP<T>(rPb, sP0, idx_in_warpgroup);
+        }
         // WG1 drains all shared scale reads before bar2. Publish P0 without
         // waiting for its local PV, so its remote PV can overlap even-K finish.
         // TSM ordering is explicit; this arrival does not release a KV bank.
@@ -5507,10 +5576,12 @@ __forceinline__ __device__ void wg1_subroutine(
     }
     float r_cur_max[2];
     if constexpr (T::kIsCrossCut) {
-        wg1_bunch_0_pre_crosscut<T, IS_BLK0_LAST>(
-            r_cur_max, rP1, params.scale_softmax_log2, idx_in_warpgroup,
-            smem_valid_indices, vi_softmax_wg1, smem_cross_n_reduction,
-            preloaded_valid_words);
+        if constexpr (!kHs64BoundedSoftmax<T>) {
+            wg1_bunch_0_pre_crosscut<T, IS_BLK0_LAST>(
+                r_cur_max, rP1, params.scale_softmax_log2, idx_in_warpgroup,
+                smem_valid_indices, vi_softmax_wg1, smem_cross_n_reduction,
+                preloaded_valid_words);
+        }
     } else {
         wg1_bunch_0_pre<T, IS_BLK0_LAST>(r_cur_max, rP1, params.scale_softmax_log2, idx_in_warpgroup, smem_valid_indices, vi_softmax_wg1);
     }
@@ -5525,9 +5596,11 @@ __forceinline__ __device__ void wg1_subroutine(
     }
 
     if constexpr (T::kIsCrossCut) {
-        wg1_bunch_0_pre_crosscut_finish<T>(
-            r_cur_max, params.scale_softmax_log2, idx_in_warpgroup,
-            smem_cross_n_reduction);
+        if constexpr (!kHs64BoundedSoftmax<T>) {
+            wg1_bunch_0_pre_crosscut_finish<T>(
+                r_cur_max, params.scale_softmax_log2, idx_in_warpgroup,
+                smem_cross_n_reduction);
+        }
     }
 
     // Same C-fragment layout requirement as rPb (see wg0 above).
@@ -5545,8 +5618,13 @@ __forceinline__ __device__ void wg1_subroutine(
         // Complete every shared scale read before acknowledging bar2: WG0
         // may otherwise reach the next softmax after a nonblocking bar3.
         hs64_shared_exchange_sync<T>(7, 256);
-        scale_rO_pv_product_with_cache<T>(
-            rO1, sScale0, sScale1, wg1_scale_cache, rL, idx_in_warpgroup);
+        if constexpr (kHs64BoundedSoftmax<T>) {
+            rL[0] += wg1_scale_cache.sum0;
+            rL[1] += wg1_scale_cache.sum1;
+        } else {
+            scale_rO_pv_product_with_cache<T>(
+                rO1, sScale0, sScale1, wg1_scale_cache, rL, idx_in_warpgroup);
+        }
     } else if constexpr (T::kParkQ5Fragment) {
         // Scores are dead after producing rP1b. Reuse their registers for
         // the two peer scale0 values that WG1 would otherwise read after
@@ -6446,7 +6524,7 @@ __forceinline__ __device__ void hs64_attention(
         // Initialize the CTA-owned softmax max state before the existing prolog
         // barrier so both warpgroups observe it before entering the mainloop.
         if (threadIdx.x < size(sM)) {
-            sM[threadIdx.x] = MAX_INIT_VAL_SM;
+            sM[threadIdx.x] = kHs64BoundedSoftmax<T> ? kHs64LogitBound : MAX_INIT_VAL_SM;
         }
 
         // CTA-wide barrier after prolog loads and sM initialization.
