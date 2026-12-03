@@ -76,6 +76,31 @@ def check_bounded_rows():
     graph.replay()
     check(replayed, main_value=64)
 
+    # All ten tiles are live. Distinct head scores and a changing mix of signed
+    # extra tiles make a probability read from the wrong head group observable.
+    main[0, 0, 0, 512:] = 127
+    extra[0, 1, 0, :256] = 0xCC  # Two negative E2M1 values per byte.
+    main_ids.zero_()
+    gains = torch.tensor([-2, 1, -1, 2], device=device, dtype=torch.float32).repeat_interleave(16)
+    q.view(rows, 32, 64, 16).copy_(gains[None, None, :, None])
+    for shift in (0, 3, 7):
+        positive_tiles = 1 + (torch.arange(rows, device=device) + shift) % 7
+        negative = torch.arange(8, device=device)[None, :] >= positive_tiles[:, None]
+        extra_ids.view(rows, 8, 64).copy_(negative.roll(shift, dims=1)[:, :, None])
+        graph.replay()
+        codes, scales, lse = replayed
+        logits = torch.stack((gains, 2 * gains, -2 * gains), dim=1)
+        counts = torch.stack((torch.full_like(positive_tiles, 128), positive_tiles * 64,
+                              (8 - positive_tiles) * 64), dim=1).float()
+        weights = logits.exp()[None, :, :] * counts[:, None, :]
+        torch.testing.assert_close(lse, weights.sum(-1).log(), rtol=1e-5, atol=2e-5)
+        expected = (weights[:, :, 0] + 2 * (weights[:, :, 1] - weights[:, :, 2])) / (1 + weights.sum(-1))
+        scale = (scales.contiguous().view(torch.uint8).float() - 127).exp2().reshape(rows, 8, 16, 8)
+        scale = scale.transpose(2, 3).reshape(rows, 64, 16)
+        actual = codes.float().reshape(rows, 8, 16, 8, 32).transpose(2, 3).reshape(rows, 64, 16, 32)
+        torch.testing.assert_close(actual * scale[..., None], expected[:, :, None, None].expand_as(actual),
+                                   rtol=0.065, atol=0.004)
+
 
 def test_bounded_softmax_decode_graph():
     if not torch.cuda.is_available() or "M890" not in torch.cuda.get_device_name():

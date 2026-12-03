@@ -49,6 +49,7 @@ template<bool F> inline constexpr Hs64Worklist kWorklist<BoundedSoftmax<F>> = Hs
 template<bool F> inline constexpr bool kHs64Wg1DirectPeerMax<BoundedSoftmax<F>> = true;
 template<bool F> inline constexpr bool kSplitEvenFp4<Hs64PackedExtraStep<BoundedSoftmax<F>>> = true;
 template<bool F> inline constexpr bool kHs64BoundedSoftmax<BoundedSoftmax<F>> = true;
+template<bool F> inline constexpr bool kSplitLocalProbabilityGroup<Hs64PackedExtraStep<BoundedSoftmax<F>>> = true;
 template<bool FloatKV>
 using Hs64SplitProbability = fused_norm_rope_attn_rope_cast_fwd::core_attn::FusedHs64SplitProbabilityTraits<FloatKV>;
 template<bool FloatKV> inline constexpr int kPackedMain<Hs64SplitProbability<FloatKV>> = 128;
