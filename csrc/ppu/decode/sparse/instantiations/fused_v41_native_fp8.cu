@@ -2,7 +2,6 @@
 #include <c10/cuda/CUDAException.h>
 #include <cstdlib>
 #include <cstring>
-#include <limits>
 #include "ppu/sparse_native_fp8_attention.cuh"
 #include <ppu/cute/arch/copy_ppu0015_aiu.hpp>
 
@@ -13,13 +12,9 @@ using namespace flashmla_fp8_std;
 constexpr int Threads = 256;
 constexpr int BaseShared = 3 * 64 * 512 + 64 * 64 + 2176 * 4 + 11 * 64 * 4 + 256;
 constexpr int Shared = 64 * 512 * sizeof(float);
-constexpr int CompactVerifyShared = 85 * 1024;
-constexpr int WideVerifyShared = 168 * 1024;
-
-enum class ProbabilityLayout { Interleaved, Matrix, Split };
-enum class WideStageRotation { None, AlternatingCTA, LaunchGroup };
-enum class PVWarpRotation { None, LaunchGroup, XorCTA };
-enum class SparsePrefetch { None, BeforeSwa, DuringSwa };
+constexpr int StreamingPhaseShift = 1024;
+constexpr int StreamingPrefillShared = 73 * 1024 + StreamingPhaseShift;
+static_assert(3 * StreamingPrefillShared <= 256 * 1024);
 // Three KV tiles, a compact Q tail, the probability tile, and row metadata.
 constexpr int ResidentQChunks = 10;
 constexpr int ThreeStageMaxIndices = 768;
@@ -143,7 +138,7 @@ __device__ __forceinline__ void prepare_q(const Params& p, int token, int group,
     }
 }
 
-template<bool LocalRows = false, int CopyThreads = Threads>
+template<bool LocalRows = false>
 __device__ __forceinline__ void prepare_indices(const Params& p, int token, int* ids,
                                                int width, int tid, uint32_t* validity = nullptr) {
     const int main_width = (p.topk + 63) / 64 * 64;
@@ -152,7 +147,7 @@ __device__ __forceinline__ void prepare_indices(const Params& p, int token, int*
         ? max(0, min(p.extra_topk, p.extra_topk_length[token])) : p.extra_topk;
     const int main_rows = p.num_blocks * p.page_block_size;
     const int extra_rows = p.extra_num_blocks * p.extra_page_block_size;
-    for (int i = tid; i < width; i += CopyThreads) {
+    for (int i = tid; i < width; i += Threads) {
         int value = -1;
         if (i < main_length) {
             const int v = p.indices[int64_t(token) * p.stride_indices_s_q + i];
@@ -174,12 +169,16 @@ __device__ __forceinline__ void prepare_indices(const Params& p, int token, int*
 // Snapshot both sparse pools once for each set of selections. The first
 // width entries are checked physical rows, followed by one ballot per warp.
 // The final word carries the active tile counts, including ragged rows.
-template<bool CacheFullTiles, int CopyThreads = Threads>
-__device__ __forceinline__ void publish_sparse_rows(
-    const Params& p, int width, int pitch, int* out, const int* checked,
-    const uint32_t* masks, int q, int tid, int* local_descriptor = nullptr) {
+template<bool CacheFullTiles>
+__global__ __launch_bounds__(Threads) void prepare_sparse_rows(Params p, int width, int pitch, int* out) {
+    __shared__ int checked[ThreeStageMaxIndices];
+    __shared__ uint32_t masks[ThreeStageMaxIndices / 32];
+    const int tid = threadIdx.x;
+    const int q = blockIdx.x;
+    prepare_indices<true>(p, q, checked, width, tid, masks);
+    __syncthreads();
     int* row = out + int64_t(q) * pitch;
-    for (int i = tid; i < width; i += CopyThreads) row[i] = checked[i];
+    for (int i = tid; i < width; i += Threads) row[i] = checked[i];
     if (tid < width / 32) row[width + tid] = static_cast<int>(masks[tid]);
     unsigned full_tiles = 0;
     if constexpr (CacheFullTiles) {
@@ -191,82 +190,32 @@ __device__ __forceinline__ void publish_sparse_rows(
     if (tid == 0) {
         const int main = p.topk_length ? max(0, min(p.topk, p.topk_length[q])) : p.topk;
         const int extra = p.extra_topk_length ? max(0, min(p.extra_topk, p.extra_topk_length[q])) : p.extra_topk;
-        int descriptor = (main + 63) / 64 | (((extra + 63) / 64) << 8);
+        row[pitch - 1] = (main + 63) / 64 | (((extra + 63) / 64) << 8);
         // The high bit distinguishes an enriched descriptor from an older row snapshot.
-        if constexpr (CacheFullTiles) descriptor |= static_cast<int>(0x80000000u | (full_tiles << 16));
-        row[pitch - 1] = descriptor;
-        if (local_descriptor) *local_descriptor = descriptor;
+        if constexpr (CacheFullTiles) row[pitch - 1] |= static_cast<int>(0x80000000u | (full_tiles << 16));
     }
 }
-
-template<bool CacheFullTiles>
-__global__ __launch_bounds__(Threads) void prepare_sparse_rows(Params p, int width, int pitch, int* out) {
-    __shared__ int checked[ThreeStageMaxIndices];
-    __shared__ uint32_t masks[ThreeStageMaxIndices / 32];
-    const int tid = threadIdx.x;
-    const int q = blockIdx.x;
-    prepare_indices<true>(p, q, checked, width, tid, masks);
-    __syncthreads();
-    publish_sparse_rows<CacheFullTiles>(p, width, pitch, out, checked, masks, q, tid);
-}
-
-template<int Rows = 64>
-struct VerifyKV128 {
-    E4M3* data;
-
-    __device__ __forceinline__ E4M3& operator()(int row, int dim) const {
-        constexpr int Width = 128;
-        const int column = (dim % Width) ^ ((row & 7) * 16);
-        return data[(dim / Width) * (Rows * Width) + row * Width + column];
-    }
-};
-
-// The last four channel cubes exchange their two K32 halves. This
-// distributes simultaneous PV loads across all four TSM groups.
-struct VerifyKVBalanced {
-    E4M3* base;
-
-    __device__ __forceinline__ E4M3& operator()(int row, int dim) const {
-        const int cube = dim / 64;
-        const int physical = row ^ ((cube & 4) * 8);
-        return base[cube * 4096 + physical * 64 + ((dim & 63) ^ ((physical & 6) << 3))];
-    }
-};
 
 // Native FP8 cache: 512 E4M3 bytes per row and one scalar KV scale.
 // Copy the next tile asynchronously while the current QK/PV tile executes.
-template<bool FlatCache, bool LocalRows = false, bool CheckedSnapshot = false, int TileRows = 64, int CopyThreads = Threads, bool Interleave = false, bool WholeGatherRow = false, class KTile>
+template<int Rows = 64>
+struct PrefillKV128 {
+    E4M3* data;
+    __device__ __forceinline__ E4M3& operator()(int row, int dim) const {
+        const int column = (dim % 128) ^ ((row & 7) * 16);
+        return data[(dim / 128) * (Rows * 128) + row * 128 + column];
+    }
+};
+
+template<bool FlatCache, bool LocalRows = false, bool CheckedSnapshot = false, class KTile>
 __device__ __forceinline__ void issue_k(const Params& p, KTile& sk, const int* ids, int tid,
                                         const uint8_t* tile_base = nullptr, int pool_rows = 0) {
-    constexpr int Repeats = TileRows * 8 / CopyThreads;
+    constexpr int Repeats = 512 / Threads;
     const int lane = tid & 7;
-    if constexpr (Interleave) {
-        static_assert(FlatCache && LocalRows && CheckedSnapshot && Repeats == 2);
-        // Prepare both row addresses before issuing the striped copies.
-        const int row0 = tid / 8, row1 = row0 + CopyThreads / 8;
-        const int token0 = ids[row0], token1 = ids[row1];
-        const bool valid0 = unsigned(token0) < unsigned(pool_rows);
-        const bool valid1 = unsigned(token1) < unsigned(pool_rows);
-        const auto* src0 = tile_base + int64_t(valid0 ? token0 : 0) * 512;
-        const auto* src1 = tile_base + int64_t(valid1 ? token1 : 0) * 512;
-        CUTE_UNROLL
-        for (int i = 0; i < 8; ++i) {
-            const bool second = WholeGatherRow ? i / 4 : i & 1;
-            const int stripe = WholeGatherRow ? i & 3 : i / 2;
-            const int dim = lane * 16 + stripe * 128;
-            const auto* src = second ? src1 : src0;
-            const int row = second ? row1 : row0;
-            const bool valid = second ? valid1 : valid0;
-            cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
-                *reinterpret_cast<const cute::uint128_t*>(src + dim),
-                *reinterpret_cast<cute::uint128_t*>(&sk(row, dim)), valid);
-        }
-        return;
-    }
     const int main_rows = p.num_blocks * p.page_block_size;
     CUTE_UNROLL
     for (int r = 0; r < Repeats; ++r) {
-        const int row = (tid + r * CopyThreads) / 8;
+        const int row = (tid + r * Threads) / 8;
         const int token = ids[row];
         // A snapshot is a caller-owned tensor. Bounds also hold if its
         // contents were changed or it is used with a smaller pool.
@@ -436,12 +385,13 @@ __device__ __forceinline__ void store_channelwise_output(
 
 // The QK N warps own complementary 16-column halves of a PV K32 atom.
 // Pack the two half-fragments directly into the reader's lane order.
-template<class Traits, int BM, int ScoreValues, bool CheckSaturation = false, bool LaneSum = false, ProbabilityLayout PLayout = ProbabilityLayout::Interleaved, class Scores>
+template<class Traits, int BM, int ScoreValues, bool CheckSaturation = false, bool SplitP = false, bool LaneSum = false, class Scores>
 __device__ __forceinline__ unsigned publish_pv_fragments(
     Scores& scores, E4M3* shared_p, float* sums, int lane, int wm, int wn,
     int r0, int r1, float mx0, float mx1, float scale_log2, float2* lane_sum = nullptr) {
     static_assert((ScoreValues == 16 && Traits::QKWarpN == 2) ||
-                  ((ScoreValues == 8 || ScoreValues == 16) && Traits::QKWarpN == 4));
+                  (ScoreValues == 8 && Traits::QKWarpN == 4));
+    static_assert(!SplitP || (ScoreValues == 16 && Traits::QKWarpN == 2));
     unsigned clipped = 0;
     float partial[2] = {};
     uint16_t pairs[ScoreValues / 2];
@@ -450,27 +400,15 @@ __device__ __forceinline__ unsigned publish_pv_fragments(
         scores, partial, mx0, mx1, scale_log2, save_pair);
     CUTE_UNROLL
     for (int k = 0; k < ScoreValues / 8; ++k) {
-        const int pair = Traits::QKWarpN == 4 ? wn / 2 + 2 * k : k;
+        const int pair = Traits::QKWarpN == 4 ? wn / 2 : k;
         const uint2 fragment{
             uint32_t(pairs[k * 4]) | (uint32_t(pairs[k * 4 + 2]) << 16),
             uint32_t(pairs[k * 4 + 1]) | (uint32_t(pairs[k * 4 + 3]) << 16)};
-        constexpr int Panels = ScoreValues == 16 && Traits::QKWarpN == 4 ? 4 : 2;
-        if constexpr (PLayout == ProbabilityLayout::Matrix) {
-            // Match the native PV matrix load's head/key order and TSM swizzle.
-            const int column = pair * 32 + (wn & 1) * 16 + (lane & 3) * 4;
-            constexpr int Width = ScoreValues == 16 && Traits::QKWarpN == 4 ? 128 : 64;
-            const int swizzle = Width == 128 ? (r0 & 7) * 16 : (r0 & 6) << 3;
-            const int offset = r0 * Width + (column ^ swizzle);
-            *reinterpret_cast<uint32_t*>(shared_p + offset) = fragment.x;
-            *reinterpret_cast<uint32_t*>(shared_p + offset + 8 * Width) = fragment.y;
-        } else if constexpr (PLayout == ProbabilityLayout::Split) {
-            // Write the complementary key halves into separate 256-byte planes.
-            const int offset = (wm * Panels + pair) * 512 + (wn & 1) * 256 + lane * 8;
-            *reinterpret_cast<uint2*>(shared_p + offset) = fragment;
-        } else {
-            const int offset = ((wm * Panels + pair) * 32 + lane) * 16 + (wn & 1) * 8;
-            *reinterpret_cast<uint2*>(shared_p + offset) = fragment;
-        }
+        // Match the decode reference's separate256-byte key-half planes.
+        const int offset = SplitP
+            ? (wm * 2 + pair) * 512 + (wn & 1) * 256 + lane * 8
+            : ((wm * 2 + pair) * 32 + lane) * 16 + (wn & 1) * 8;
+        *reinterpret_cast<uint2*>(shared_p + offset) = fragment;
         if constexpr (CheckSaturation) {
             // Positive E4M3 bytes cannot carry into their neighbor when adding two.
             // Codes 0x7e and 0x7f flag possible saturation or a NaN.
@@ -511,22 +449,13 @@ __device__ __forceinline__ uint32_t scale_verify_half(uint32_t word, float facto
     return *reinterpret_cast<const uint32_t*>(&product);
 }
 
-template<bool Selective, bool SkipUnit, class Output>
-__device__ __forceinline__ void rescale_half_fragments(
-        Output& acc, const float* factors, int row, unsigned changed_low = 0, unsigned changed_high = 0) {
+template<class Output>
+__device__ __forceinline__ void rescale_half_fragments(Output& acc, const float* factors, int row) {
     CUTE_UNROLL
     for (int m = 0; m < 4; ++m) {
         CUTE_UNROLL
         for (int h = 0; h < 2; ++h) {
-            const int group = 2 * m + h;
-            if constexpr (Selective) {
-                const unsigned changed = m < 2 ? changed_low : changed_high;
-                if (((changed >> ((group & 3) * 8)) & 0xffu) == 0) continue;
-            }
-            const float factor = factors[group * 8 + row];
-            if constexpr (SkipUnit) {
-                if (factor == 1.f) continue;
-            }
+            const float factor = factors[(2 * m + h) * 8 + row];
             const bool use_half = factor == 0.f || factor >= 0x1p-24f;
             const __half2 packed_factor = __floats2half2_rn(factor, factor);
             CUTE_UNROLL
@@ -539,9 +468,7 @@ __device__ __forceinline__ void rescale_half_fragments(
                         const auto value = *reinterpret_cast<const __half2*>(&word);
                         const auto scaled = __hmul2(value, packed_factor);
                         word = *reinterpret_cast<const uint32_t*>(&scaled);
-                    } else {
-                        word = scale_verify_half(word, factor);
-                    }
+                    } else word = scale_verify_half(word, factor);
                     acc(e, m, n) = word;
                 }
             }
@@ -549,32 +476,16 @@ __device__ __forceinline__ void rescale_half_fragments(
     }
 }
 
-template<class Traits, int BM, int ScoreValues, int Margin, bool LaneSum, bool Final,
-         ProbabilityLayout PLayout, bool SelectivePV, bool BoostInitialGauge, bool FirstTile = false, bool SkipUnit = false,
-         bool BufferedGauge = false, bool TsmPublication = false, bool AtomicClipVote = false, class Scores, class Output>
+template<class Traits, int BM, int ScoreValues, int Margin, bool SplitP = false, bool LaneSum = false, bool FinalTile = false, class Scores, class Output>
 __device__ __forceinline__ void guarded_probability_tile(
         Scores& scores, Output& output, E4M3* probabilities, float* partial_max,
         float* partial_sum, float* running_max, float& running_sum, float2& denominator, float* factors,
-        int* rescale, int tile, int wm, int wn, int lane, int r0, int r1, float scale, float2 prefetched_gauge, unsigned* tile_clip = nullptr) {
+        int* rescale, unsigned* votes, int tile, int wm, int wn, int lane, int r0, int r1, float scale) {
     const int tid = threadIdx.x;
     const int warp = tid / 32;
-    auto publish_shared = [] {
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-        // This rendezvous publishes only TSM state. The KV pipeline
-        // waits for its asynchronous copies at the PV retirement point.
-        if constexpr (TsmPublication)
-            __ppu_barrier_sync(7, Traits::Threads, 15u);
-        else
-#endif
-            __syncthreads();
-    };
-    static_assert(!LaneSum || Traits::QKWarpN == 2 || Traits::QKWarpN == 4);
-    constexpr bool Packed = std::is_same_v<typename Output::value_type, uint32_t>;
-    static_assert(!SelectivePV || (Packed && BM == 64));
+    static_assert(!LaneSum || Traits::QKWarpN == 2);
     float owner_factor = 1.f;
     float2 local = make_float2(0.f, 0.f);
-    // FP32 exponent corrections apply to all lanes of a head. Reduce
-    // their separately accumulated sums before the last tile's publication.
     auto publish_denominator = [&](float2 sum) {
         sum.x += __shfl_xor_sync(0xffffffffu, sum.x, 1);
         sum.x += __shfl_xor_sync(0xffffffffu, sum.x, 2);
@@ -585,121 +496,64 @@ __device__ __forceinline__ void guarded_probability_tile(
             partial_sum[wn * BM + r1] = sum.y;
         }
     };
-    // The wide verify CTA already loads the gauge for each head it owns.
-    // Recompute the corrected gauge locally so one barrier can publish both
-    // the FP8 probabilities and the factors used to rescale PV.
-    constexpr bool MergePublish = Traits::Threads == 512 && LaneSum;
-    const bool first = FirstTile || tile == 0;
-    bool refresh = first;
-    float2 old_gauge = make_float2(NEG_INF, NEG_INF);
-    // Prepared rows keep their validity bitmap with the indices, leaving
-    // the scratch after the rescale flag available for one byte per warp.
-    auto* votes = reinterpret_cast<unsigned*>(rescale + 1);
+    bool refresh = tile == 0;
     if (!refresh) {
-        old_gauge = BufferedGauge ? prefetched_gauge : make_float2(running_max[r0], running_max[r1]);
-        const unsigned clipped = publish_pv_fragments<Traits, BM, ScoreValues, true, LaneSum, PLayout>(
+        const unsigned clipped = publish_pv_fragments<Traits, BM, ScoreValues, true, SplitP, LaneSum>(
             scores, probabilities, partial_sum, lane, wm, wn, r0, r1,
-            old_gauge.x, old_gauge.y, scale, &local);
+            running_max[r0], running_max[r1], scale, &local);
         if constexpr (LaneSum) {
             local.x += denominator.x;
             local.y += denominator.y;
-            if constexpr (Final) publish_denominator(local);
+            // This shared publication is consumed only after the vote barrier.
+            if constexpr (FinalTile) publish_denominator(local);
         }
         const unsigned bad = __ballot_sync(0xffffffffu, clipped != 0);
-        if constexpr (AtomicClipVote) {
-            if (lane == 0 && bad != 0) atomicOr(tile_clip, 1u);
-            publish_shared();
-            refresh = UNIF(*tile_clip) != 0;
-        } else {
-            if (lane == 0) reinterpret_cast<uint8_t*>(votes)[warp] = bad != 0;
-            publish_shared();
-            if constexpr (MergePublish) {
-                // Split the four vote words across lanes and reduce once per warp.
-                constexpr int Words = Traits::Threads / 128;
-                refresh = UNIF(__any_sync(0xffffffffu, votes[lane & (Words - 1)] != 0));
-            } else {
-                unsigned saturated = votes[0] | votes[1];
-                if constexpr (Traits::Threads == 512)
-                    saturated |= votes[2] | votes[3];
-                refresh = UNIF(saturated) != 0;
-            }
-        }
+        // One saturation byte per warp lets the whole CTA check two aligned words.
+        if (lane == 0) reinterpret_cast<uint8_t*>(votes)[warp] = bad != 0;
+        __syncthreads();
+        refresh = UNIF(votes[0] | votes[1]) != 0;
     }
     if (refresh) {
-        if constexpr (!SelectivePV) {
-            if (tid == 0) *rescale = 0;
-        }
+        if (tid == 0) *rescale = 0;
         flashmla_fp8_std::reduce_score_max<Traits, BM, ScoreValues>(
             scores, partial_max, lane, wn, r0, r1);
-        publish_shared();
-        auto repaired_gauge = [&](int row, float old) {
-            float maximum = fmaxf(partial_max[row], partial_max[BM + row]);
-            if constexpr (Traits::QKWarpN == 4)
-                maximum = fmaxf(maximum, fmaxf(partial_max[2 * BM + row], partial_max[3 * BM + row]));
-            const float peak = maximum * scale;
-            // Add headroom only if the first tile has a low log2 maximum.
-            const int margin = Margin + (BoostInitialGauge && first && peak <= 4.f ? 2 : 0);
-            return peak > old ? ceilf(peak) + float(margin) : old;
-        };
-        auto correction = [](float old, float next) {
-            return old == NEG_INF ? 1.f : exp2f(old - next);
-        };
+        __syncthreads();
         if (tid < BM) {
-            const float old = FirstTile ? NEG_INF : running_max[tid];
-            const float next = repaired_gauge(tid, old);
-            const float factor = correction(old, next);
+            const float old = running_max[tid];
+            const float peak = fmaxf(partial_max[tid], partial_max[BM + tid]) * scale;
+            const float next = peak > old ? ceilf(peak) + float(Margin) : old;
+            const float factor = old == NEG_INF ? 1.f : exp2f(old - next);
             running_max[tid] = next;
             owner_factor = factor;
             factors[tid] = factor;
-            if constexpr (SelectivePV) {
-                const unsigned changed = __ballot_sync(0xffffffffu, factor != 1.f);
-                // One ballot covers four head groups and is shared by all PV warps.
-                if (lane == 0) votes[warp] = changed;
-            } else {
-                if (factor != 1.f) *rescale = 1;
-            }
+            if (factor != 1.f) *rescale = 1;
         }
-        if constexpr (!MergePublish) publish_shared();
-        const float next0 = MergePublish ? repaired_gauge(r0, old_gauge.x) : running_max[r0];
-        const float next1 = MergePublish ? repaired_gauge(r1, old_gauge.y) : running_max[r1];
-        publish_pv_fragments<Traits, BM, ScoreValues, false, LaneSum, PLayout>(
-            scores, probabilities, partial_sum, lane, wm, wn, r0, r1, next0, next1, scale, &local);
+        __syncthreads();
+        publish_pv_fragments<Traits, BM, ScoreValues, false, SplitP, LaneSum>(
+            scores, probabilities, partial_sum, lane, wm, wn, r0, r1,
+            running_max[r0], running_max[r1], scale, &local);
         if constexpr (LaneSum) {
-            const float factor0 = MergePublish ? correction(old_gauge.x, next0) : factors[r0];
-            const float factor1 = MergePublish ? correction(old_gauge.y, next1) : factors[r1];
-            local.x = fmaf(denominator.x, factor0, local.x);
-            local.y = fmaf(denominator.y, factor1, local.y);
-            if constexpr (Final) publish_denominator(local);
+            // Refresh replaces the provisional clipped total. The old private
+            // denominator is rescaled with the same head-specific exponent.
+            local.x = fmaf(denominator.x, factors[r0], local.x);
+            local.y = fmaf(denominator.y, factors[r1], local.y);
+            if constexpr (FinalTile) publish_denominator(local);
         }
-        if constexpr (MergePublish) publish_shared();
-        if constexpr (!FirstTile) {
-            if constexpr (SelectivePV) {
-                const unsigned changed_low = UNIF(votes[0]), changed_high = UNIF(votes[1]);
-                if (changed_low | changed_high)
-                    rescale_half_fragments<true, SkipUnit>(output, factors, lane / 4, changed_low, changed_high);
-            } else if (*rescale) {
-                if constexpr (Packed)
-                    rescale_half_fragments<false, SkipUnit>(output, factors, lane / 4);
-                else
-                    flashmla_fp8_std::rescale_output<Traits, BM>(output, factors, lane / 4);
-            }
+        if (*rescale) {
+            if constexpr (std::is_same_v<typename Output::value_type, uint32_t>)
+                rescale_half_fragments(output, factors, lane / 4);
+            else flashmla_fp8_std::rescale_output<Traits, BM>(output, factors, lane / 4);
         }
-        if constexpr (!MergePublish) publish_shared();
+        __syncthreads();
     }
     if constexpr (LaneSum) {
-        if constexpr (Final) {
-            if (tid < BM) {
-                running_sum = partial_sum[tid] + partial_sum[BM + tid];
-                if constexpr (Traits::QKWarpN == 4)
-                    running_sum += partial_sum[2 * BM + tid] + partial_sum[3 * BM + tid];
-            }
+        if constexpr (FinalTile) {
+            if (tid < BM) running_sum = partial_sum[tid] + partial_sum[BM + tid];
         } else {
             denominator = local;
         }
     } else if (tid < BM) {
-        float tile_sum = partial_sum[tid] + partial_sum[BM + tid];
-        if constexpr (Traits::QKWarpN == 4)
-            tile_sum += partial_sum[2 * BM + tid] + partial_sum[3 * BM + tid];
+        const float tile_sum = partial_sum[tid] + partial_sum[BM + tid];
         running_sum = refresh ? running_sum * owner_factor + tile_sum : running_sum + tile_sum;
     }
 }
@@ -775,91 +629,48 @@ __device__ __forceinline__ void verify_mma_half(A a, B b, C c) {
 #endif
 }
 
-using VerifyVWords = uint32_t __attribute__((ext_vector_type(4)));
-
-extern "C" __device__ VerifyVWords __ppu_ldmatrix_swizzle_bulk_tensor_m8n8_x4_trans_b16(
-    const int*, int, int, int);
-
-template<bool UniformWarp = false, bool WiderCube = false, ProbabilityLayout PLayout = ProbabilityLayout::Interleaved,
-         bool BalanceKV = false, bool DeepVLookahead = false, bool SequentialPV = false, int ColumnVLead = 0, class PFragment, class PVMma, class Output, class PVEnd = decltype(nullptr)>
+template<class PFragment, class PVMma, class Output>
 __device__ __forceinline__ void accumulate_pv_64_heads(
-    E4M3* shared_k, const E4M3* shared_p, PFragment& rP, PVMma mpv, Output& acc_o,
-    PVEnd end = {}, int remapped_warp = -1) {
+    E4M3* shared_k, const E4M3* shared_p, PFragment& rP, PVMma mpv, Output& acc_o) {
     const int lane = threadIdx.x % 32;
-    // Packed PV uses warp-uniform column tiles. Keep their addresses scalar.
-    const int warp = remapped_warp >= 0 ? remapped_warp
-        : UniformWarp ? UNIF(threadIdx.x / 32) : threadIdx.x / 32;
-    constexpr int CubeWords = WiderCube ? 64 : 32;
+    // Every lane consumes the same V column tile; keep its address scalar.
+    const int warp = threadIdx.x / 32;
+    constexpr int CubeWords = 32;
     using VLoad = cute::PPU0015_TSM_LD_SWZL<cute::bfloat16_t, 64, CubeWords, true, true, 256 / CubeWords>;
-    const int cube = WiderCube ? warp / 2 : warp;
-    const int channel = WiderCube ? (warp & 1) * 32 : 0;
+    const int cube = warp;
+    constexpr int channel = 0;
     auto slice = mpv.get_slice(threadIdx.x);
     auto rV = slice.partition_fragment_B(
         make_tensor(make_smem_ptr(shared_k), Layout<Shape<_512, _64>, Stride<_1, _512>>{}));
     uint32_t lower[2][2][4], upper[2][2][4];
-    uint32_t columns[2][4][4];
-    constexpr bool LoadColumns = UniformWarp && WiderCube;
-    static_assert(!ColumnVLead || LoadColumns);
-    constexpr int VLead = ColumnVLead ? ColumnVLead : LoadColumns ? (DeepVLookahead ? 4 : 2) : 1;
     // Each V load supplies a pair of columns. Visit both columns before
     // moving to the next head fragment, keeping their independent MMA chains live.
     // Start K32 panel 1 after twelve panel-0 updates. The four overlapping
     // chains target different head/column fragments and preserve each dot product's K order.
     auto scheduled_packet = [](int step) {
-        if (SequentialPV || step < 12 || step >= 20) return step;
+        if (step < 12 || step >= 20) return step;
         const int offset = step - 12;
         return ((offset & 1) ? 16 : 12) + offset / 2;
     };
     CUTE_UNROLL
-    for (int step = -VLead; step < 32; ++step) {
+    for (int step = -1; step < 32; ++step) {
         const int next = scheduled_packet(step + 1);
-        if constexpr (LoadColumns) {
-            const int packet = scheduled_packet(step + VLead);
-            if (packet < 32 && packet % 8 < 2) {
-                const int k = packet / 16, n = (packet / 8 % 2) * 2 + packet % 2;
-                // Load one K32-by-N16 column fragment. Each lane still
-                // holds both channel bytes for the same keys.
-                const int address = UNIF(int(reinterpret_cast<uintptr_t>(shared_k) / 16)
-                    + cube * 512 + k * 256 + channel / 8 + n);
-                const auto* ptr = reinterpret_cast<const int*>(static_cast<uintptr_t>(address));
-                const auto words = __ppu_ldmatrix_swizzle_bulk_tensor_m8n8_x4_trans_b16(ptr, 128, 64, 0);
-                CUTE_UNROLL
-                for (int i = 0; i < 4; ++i) columns[k][n][i] = words[i];
-            }
-        } else if (next < 32 && next % 8 == 0) {
+        if (next < 32 && next % 8 == 0) {
             const int k = next / 16, pair = (next / 8) % 2;
-            const int row = (k ^ int(BalanceKV && warp >= 4)) * 32;
-            VLoad::copy(lower[k][pair], shared_k, row, channel + pair * 16, cube);
-            VLoad::copy(upper[k][pair], shared_k, row + 16, channel + pair * 16, cube);
+            VLoad::copy(lower[k][pair], shared_k, k * 32, channel + pair * 16, cube);
+            VLoad::copy(upper[k][pair], shared_k, k * 32 + 16, channel + pair * 16, cube);
         }
-        if (next >= 0 && next < 32 && next % 16 < 8 && next % 2 == 0) {
+        if (next < 32 && next % 16 < 8 && next % 2 == 0) {
             const int k = next / 16, m = (next % 8) / 2;
-            if constexpr (PLayout == ProbabilityLayout::Matrix) {
-                const int base = UNIF(int(reinterpret_cast<uintptr_t>(shared_p) / 16));
-                PPU_LDM(reinterpret_cast<uint32_t*>(&rP(0, m, k)), base + m * 64 + k * 2, 1, 32);
-            } else if constexpr (PLayout == ProbabilityLayout::Split) {
-                auto* packet = reinterpret_cast<uint2*>(&rP(0, m, k));
-                const auto* plane = reinterpret_cast<const uint2*>(shared_p) + (m * 2 + k) * 64 + lane;
-                packet[0] = plane[0];
-                packet[1] = plane[32];
-            } else {
-                *reinterpret_cast<uint4*>(&rP(0, m, k)) =
-                    reinterpret_cast<const uint4*>(shared_p)[(m * 2 + k) * 32 + lane];
-            }
+            *reinterpret_cast<uint4*>(&rP(0, m, k)) =
+                reinterpret_cast<const uint4*>(shared_p)[(m * 2 + k) * 32 + lane];
         }
         if (step >= 0) {
             const int packet = scheduled_packet(step);
             const int k = packet / 16, m = (packet % 8) / 2, n = ((packet / 8) % 2) * 2 + packet % 2;
             if (m == 0) {
-                const uint32_t* lo;
-                const uint32_t* hi;
-                if constexpr (LoadColumns) {
-                    lo = columns[k][n];
-                    hi = lo + 2;
-                } else {
-                    lo = lower[k][n / 2] + (n % 2) * 2;
-                    hi = upper[k][n / 2] + (n % 2) * 2;
-                }
+                const uint32_t* lo = lower[k][n / 2] + (n % 2) * 2;
+                const uint32_t* hi = upper[k][n / 2] + (n % 2) * 2;
                 auto* v = reinterpret_cast<uint32_t*>(&rV(0, n, k));
                 v[0] = __byte_perm(lo[0], lo[1], 0x6420);
                 v[1] = __byte_perm(hi[0], hi[1], 0x6420);
@@ -868,71 +679,41 @@ __device__ __forceinline__ void accumulate_pv_64_heads(
             }
             if constexpr (std::is_same_v<typename Output::value_type, uint32_t>)
                 verify_mma_half(rP(_, m, k), rV(_, n, k), acc_o(_, m, n));
-            else
-                cute::gemm(mpv, rP(_, m, k), rV(_, n, k), acc_o(_, m, n));
-            if constexpr (!std::is_same_v<PVEnd, decltype(nullptr)>) {
-                // The last V load has completed at packet 24. The
-                // remaining packets use only register operands.
-                if (step == 24) end();
-            }
+            else cute::gemm(mpv, rP(_, m, k), rV(_, n, k), acc_o(_, m, n));
         }
     }
 }
 
-// Each warp consumes four P packets and accumulates 32 output channels.
-template<bool WiderCube = false, bool MatrixP = false, class Mma, class Output>
-__device__ __forceinline__ void accumulate_pv_sixteen_warps(
-    E4M3* kv, const E4M3* shared_p, Mma mma, Output& acc) {
-    const int warp = UNIF(threadIdx.x / 32), lane = threadIdx.x & 31;
-    constexpr int Steps = 16, PLead = 3, VLead = 5;
-    constexpr int CubeWords = WiderCube ? 64 : 32;
-    using Load = cute::PPU0015_TSM_LD_SWZL<cute::bfloat16_t, 128, CubeWords, true, true, 256 / CubeWords>;
-    const int cube = WiderCube ? warp / 4 : warp / 2;
-    const int channel = (warp & (WiderCube ? 3 : 1)) * 16;
-    const int base = UNIF(int(reinterpret_cast<uintptr_t>(shared_p) / 16));
-    uint32_t lower[4][4], upper[4][4];
-    auto probability = make_tensor<E4M3>(Shape<_16, _16>{});
-    auto left = make_tensor<E4M3>(Shape<_16>{});
-    auto right = make_tensor<E4M3>(Shape<_16>{});
-    // Prefetch each probability and value packet ahead of its first MMA.
-    // Each output fragment still accumulates the four K panels in order.
+template<class Output>
+__device__ __forceinline__ void accumulate_pv_64_compact(E4M3* keys, const E4M3* probabilities, Output& output) {
+    const int lane = threadIdx.x & 31, warp = UNIF(threadIdx.x / 32);
+    using VLoad = cute::PPU0015_TSM_LD_SWZL<cute::bfloat16_t, 64, 64, true, true, 4>;
     CUTE_UNROLL
-    for (int step = -VLead; step < Steps; ++step) {
-        const int p_next = step + PLead;
-        if (p_next >= 0 && p_next < Steps) {
-            const int m = p_next % 4, k = p_next / 4;
-            if constexpr (MatrixP) {
-                PPU0015_TSM_LD_SWZL_IMPL<cute::bfloat16_t, false>{}(
-                    reinterpret_cast<int*>(&probability(0, p_next)), base + m * 128 + k * 2, 1, 64, 0);
-            } else {
-                *reinterpret_cast<uint4*>(&probability(0, p_next)) =
-                    reinterpret_cast<const uint4*>(shared_p)[(m * 4 + k) * 32 + lane];
+    for (int k = 0; k < 2; ++k) {
+        CUTE_UNROLL
+        for (int pair = 0; pair < 2; ++pair) {
+            uint32_t lower[4], upper[4];
+            VLoad::copy(lower, keys, k * 32, (warp & 1) * 32 + pair * 16, warp / 2);
+            VLoad::copy(upper, keys, k * 32 + 16, (warp & 1) * 32 + pair * 16, warp / 2);
+            auto value0 = make_tensor<uint32_t>(Shape<_4>{});
+            auto value1 = make_tensor<uint32_t>(Shape<_4>{});
+            value0(0) = __byte_perm(lower[0], lower[1], 0x6420);
+            value0(1) = __byte_perm(upper[0], upper[1], 0x6420);
+            value0(2) = __byte_perm(lower[0], lower[1], 0x7531);
+            value0(3) = __byte_perm(upper[0], upper[1], 0x7531);
+            value1(0) = __byte_perm(lower[2], lower[3], 0x6420);
+            value1(1) = __byte_perm(upper[2], upper[3], 0x6420);
+            value1(2) = __byte_perm(lower[2], lower[3], 0x7531);
+            value1(3) = __byte_perm(upper[2], upper[3], 0x7531);
+            CUTE_UNROLL
+            for (int m = 0; m < 4; ++m) {
+                auto packet = make_tensor<uint32_t>(Shape<_4>{});
+                const auto* plane = reinterpret_cast<const uint2*>(probabilities) + (m * 2 + k) * 64 + lane;
+                *reinterpret_cast<uint2*>(&packet(0)) = plane[0];
+                *reinterpret_cast<uint2*>(&packet(2)) = plane[32];
+                verify_mma_half(packet, value0, output(_, m, pair * 2));
+                verify_mma_half(packet, value1, output(_, m, pair * 2 + 1));
             }
-        }
-        const int v_next = step + VLead;
-        if (v_next >= 0 && v_next < Steps && v_next % 4 == 0) {
-            const int k = v_next / 4;
-            Load::copy(lower[k], kv, k * 32, channel, cube);
-            Load::copy(upper[k], kv, k * 32 + 16, channel, cube);
-        }
-        if (step >= 0) {
-            const int m = step % 4, k = step / 4;
-            if (m == 0) {
-                const auto* lo = lower[k];
-                const auto* hi = upper[k];
-                auto* a = reinterpret_cast<uint32_t*>(&left(0));
-                auto* b = reinterpret_cast<uint32_t*>(&right(0));
-                a[0] = __byte_perm(lo[0], lo[1], 0x6420);
-                a[1] = __byte_perm(hi[0], hi[1], 0x6420);
-                a[2] = __byte_perm(lo[0], lo[1], 0x7531);
-                a[3] = __byte_perm(hi[0], hi[1], 0x7531);
-                b[0] = __byte_perm(lo[2], lo[3], 0x6420);
-                b[1] = __byte_perm(hi[2], hi[3], 0x6420);
-                b[2] = __byte_perm(lo[2], lo[3], 0x7531);
-                b[3] = __byte_perm(hi[2], hi[3], 0x7531);
-            }
-            cute::gemm(mma, probability(_, step), left, acc(_, m, 0));
-            cute::gemm(mma, probability(_, step), right, acc(_, m, 1));
         }
     }
 }
@@ -962,16 +743,16 @@ __device__ __forceinline__ void normalize_direct_pv(
 // The PV fragment owns contiguous four-channel pieces. Keep them in registers
 // through normalization and inverse RoPE. Eight warps contribute to each
 // scale for the following WO-A contraction (eight heads by 512 channels).
-template<int Groups = 8, class Output>
+template<class Output>
 __device__ __forceinline__ void store_channelwise_fragment(
-    const Params& p, int token, int head_group, Output& acc, const float (&rs)[Groups],
+    const Params& p, int token, int head_group, Output& acc, const float (&rs)[8],
     char* scratch, int warp, int lane) {
     auto* partial = reinterpret_cast<float*>(scratch);
-    auto* inverses = partial + 8 * Groups;
+    auto* inverses = partial + 64;
     const int tid = warp * 32 + lane;
     const auto* rope = p.cos_sin_cache + int64_t(p.token_positions[token]) * 64;
     CUTE_UNROLL
-    for (int g = 0; g < Groups; ++g) {
+    for (int g = 0; g < 8; ++g) {
         const int m = g / 2, j = 2 * (g & 1);
         float maximum = 0.f;
         CUTE_UNROLL
@@ -996,8 +777,8 @@ __device__ __forceinline__ void store_channelwise_fragment(
         if (lane == 0) partial[g * 8 + warp] = maximum;
     }
     __syncthreads();
-    const int64_t group_base = int64_t(token) * p.n_wv_group + head_group * Groups;
-    if (tid < 8 * Groups) {
+    const int64_t group_base = int64_t(token) * p.n_wv_group + head_group * 8;
+    if (tid < 64) {
         float maximum = partial[tid];
         CUTE_UNROLL
         for (int d = 4; d > 0; d /= 2)
@@ -1011,7 +792,7 @@ __device__ __forceinline__ void store_channelwise_fragment(
     __syncthreads();
     auto* output = p.out_fp8 + group_base * 4096;
     CUTE_UNROLL
-    for (int g = 0; g < Groups; ++g) {
+    for (int g = 0; g < 8; ++g) {
         const int m = g / 2, j = 2 * (g & 1);
         const float inv = inverses[g];
         CUTE_UNROLL
@@ -1027,13 +808,11 @@ __device__ __forceinline__ void store_channelwise_fragment(
     }
 }
 
-extern "C" __device__ uint32_t __ppukernel_vmaxu2_u32(uint32_t, uint32_t);
-
 // PV warps produce disjoint channel ranges. Stage the normalized values in
 // [8-head group, D/32, head within group, D%32] order. A reading warp then
 // owns the complete WO-A scale and its lanes write consecutive four-byte words.
-template<bool PackedHalf = false, bool WideVerify = false, bool FoldWoaScale = false, class Output>
-__device__ __forceinline__ bool store_prepared_channelwise_output(
+template<bool PackedHalf = false, class Output>
+__device__ __forceinline__ void store_prepared_channelwise_output(
     const Params& p, int token, int head_group, const Output& acc,
     const float (&row_scales)[8], char* scratch, int warp, int lane,
     const float* shared_scales = nullptr) {
@@ -1043,8 +822,8 @@ __device__ __forceinline__ bool store_prepared_channelwise_output(
     for (int group = 0; group < 8; ++group) {
         const int m = group / 2, j = 2 * (group & 1);
         CUTE_UNROLL
-        for (int n = 0; n < (WideVerify ? 2 : 4); ++n) {
-            const int dim = warp * (WideVerify ? 32 : 64) + n * 16 + (lane & 3) * 4;
+        for (int n = 0; n < 4; ++n) {
+            const int dim = warp * 64 + n * 16 + (lane & 3) * 4;
             // Adjacent four-lane producers use different 64-byte halves of the bank range.
             const int offset = group * 4096 + (dim / 32) * 256 + (lane / 4) * 32 +
                                ((dim & 31) ^ ((lane & 4) << 2));
@@ -1060,15 +839,8 @@ __device__ __forceinline__ bool store_prepared_channelwise_output(
         }
     }
     __syncthreads();
-    // The WO-A scale and output still belong to eight 8-head groups.
-    if constexpr (WideVerify) {
-        if (warp >= 8) return false;
-    }
-
     const int64_t group = int64_t(token) * p.n_wv_group + head_group * 8 + warp;
-    static_assert(!FoldWoaScale || (PackedHalf && !WideVerify));
-    float4 values[FoldWoaScale ? 4 : 32];
-    uint2 packed_values[FoldWoaScale ? 28 : 1];
+    float4 values[32];
     float maximum = 0.f;
     unsigned magnitude = 0;
     float scale0, scale1;
@@ -1076,22 +848,17 @@ __device__ __forceinline__ bool store_prepared_channelwise_output(
         scale0 = shared_scales[warp * 8 + lane / 8];
         scale1 = shared_scales[warp * 8 + lane / 8 + 4];
     }
-    auto unpack_scaled = [](uint2 body, float factor) {
-        const float2 a = unpack_verify_half(body.x);
-        const float2 b = unpack_verify_half(body.y);
-        return make_float4(a.x * factor, b.x * factor, a.y * factor, b.y * factor);
-    };
-    auto raw_word = [&](int step) {
-        const int offset = step * 128 + (lane ^ ((lane >> 1) & 4)) * 4;
-        const auto* raw = reinterpret_cast<const uint16_t*>(scratch);
-        return *reinterpret_cast<const uint2*>(raw + warp * 4096 + offset);
-    };
     auto read = [&](int step) {
+        const int offset = step * 128 + (lane ^ ((lane >> 1) & 4)) * 4;
         float4 v;
         if constexpr (PackedHalf) {
-            v = unpack_scaled(raw_word(step), (step & 1) ? scale1 : scale0);
+            const auto* raw = reinterpret_cast<const uint16_t*>(scratch);
+            const uint2 both = *reinterpret_cast<const uint2*>(raw + warp * 4096 + offset);
+            const float2 a = unpack_verify_half(both.x);
+            const float2 b = unpack_verify_half(both.y);
+            const float scale = (step & 1) ? scale1 : scale0;
+            v = make_float4(a.x * scale, b.x * scale, a.y * scale, b.y * scale);
         } else {
-            const int offset = step * 128 + (lane ^ ((lane >> 1) & 4)) * 4;
             v = *reinterpret_cast<const float4*>(staged + warp * 4096 + offset);
         }
         // Each pair of steps spans the eight heads of one 32-channel stripe.
@@ -1104,29 +871,10 @@ __device__ __forceinline__ bool store_prepared_channelwise_output(
         }
         return v;
     };
-    if constexpr (FoldWoaScale) {
-        uint32_t maxima[2]{};
-        CUTE_UNROLL
-        for (int step = 0; step < 28; ++step) {
-            const uint2 raw = raw_word(step);
-            packed_values[step] = raw;
-            const uint32_t magnitudes = __ppukernel_vmaxu2_u32(raw.x & 0x7fff7fffu, raw.y & 0x7fff7fffu);
-            maxima[step & 1] = __ppukernel_vmaxu2_u32(maxima[step & 1], magnitudes);
-        }
-        const auto a = unpack_verify_half(maxima[0]);
-        const auto b = unpack_verify_half(maxima[1]);
-        const float hi0 = fmaxf(a.x, a.y) * fabsf(scale0);
-        const float hi1 = fmaxf(b.x, b.y) * fabsf(scale1);
-        magnitude = max(__float_as_uint(hi0) & 0x7fffffffu, __float_as_uint(hi1) & 0x7fffffffu);
-        const uint32_t flags = __ppukernel_vmaxu2_u32(maxima[0], maxima[1]);
-        if (max(flags & 0xffffu, flags >> 16) >= 0x7c00u)
-            magnitude = 0x7f800000u;
-    }
-    constexpr int First = FoldWoaScale ? 28 : 0;
     CUTE_UNROLL
-    for (int step = First; step < 32; ++step) {
+    for (int step = 0; step < 32; ++step) {
         const float4 v = read(step);
-        values[step - First] = v;
+        values[step] = v;
         if constexpr (PackedHalf) {
             const unsigned a = max(__float_as_uint(v.x) & 0x7fffffffu, __float_as_uint(v.y) & 0x7fffffffu);
             const unsigned b = max(__float_as_uint(v.z) & 0x7fffffffu, __float_as_uint(v.w) & 0x7fffffffu);
@@ -1145,34 +893,14 @@ __device__ __forceinline__ bool store_prepared_channelwise_output(
     const float inverse = 1.f / scale;
     if (lane == 0) reinterpret_cast<float*>(p.out_sf)[group] = scale;
 
-    float merged0, merged1;
-    if constexpr (FoldWoaScale) {
-        // A finite group maximum bounds the folded factor for any nonzero
-        // half. Keep folded factors finite even for an all-zero head.
-        constexpr float Largest = std::numeric_limits<float>::max();
-        merged0 = fminf(scale0 * inverse, Largest);
-        merged1 = fminf(scale1 * inverse, Largest);
-    }
     CUTE_UNROLL
     for (int step = 0; step < 32; ++step) {
-        float4 v;
-        float factor = inverse;
-        if constexpr (FoldWoaScale) {
-            if (step < 28) {
-                v = unpack_scaled(packed_values[step], (step & 1) ? merged1 : merged0);
-                factor = 1.f;
-            } else {
-                v = values[step - First];
-            }
-        } else {
-            v = values[step];
-        }
-        const uint32_t lo = flashmla::sparse_native_fp8::pack_e4m3_pair(make_float2(v.x * factor, v.y * factor));
-        const uint32_t hi = flashmla::sparse_native_fp8::pack_e4m3_pair(make_float2(v.z * factor, v.w * factor));
+        const float4 v = values[step];
+        const uint32_t lo = flashmla::sparse_native_fp8::pack_e4m3_pair(make_float2(v.x * inverse, v.y * inverse));
+        const uint32_t hi = flashmla::sparse_native_fp8::pack_e4m3_pair(make_float2(v.z * inverse, v.w * inverse));
         const int offset = step * 128 + lane * 4;
         *reinterpret_cast<uint32_t*>(p.out_fp8 + group * 4096 + offset) = lo | (hi << 16);
     }
-    return __float_as_uint(scale) >= 0x7f800000u;
 }
 
 template<int Heads, int CTAThreads, bool NativePack = false, class QTile>
@@ -1222,41 +950,19 @@ struct SplitQueryTile {
 
 // Both selected 64-key tiles fit simultaneously. Complete their QK products
 // before allocating a live output accumulator, reusing the query operand.
-template<class S0, class S1>
-struct WindowScoreMaximum {
-    const S0& first;
-    const S1& second;
-    __device__ __forceinline__ float operator()(int i) const {
-        return fmaxf(first(i), second(i));
-    }
-};
-
-template<bool HalfPV, bool SplitHeads = false, bool Bulk16 = false, int ResidentQ = 16, bool InlineRetry = false, bool ScopedTsm = false>
-__device__ __forceinline__ bool verify_swa128_body(Params p, char* smem, int tok) {
+__global__ __launch_bounds__(Threads, 2) void verify_swa128(Params p) {
     using Traits = Fp8SparsePrefillTraits<64, 256, 64>;
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-    constexpr bool PackedTsmPublication = ScopedTsm;
-#else
-    constexpr bool PackedTsmPublication = false;
-#endif
-    static_assert(!ScopedTsm || (HalfPV && !SplitHeads && !InlineRetry));
-    auto publish_tsm = [] {
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-        if constexpr (PackedTsmPublication)
-            __ppu_barrier_sync(7, Threads, 15u);
-        else
-#endif
-            __syncthreads();
-    };
     using KLayout = decltype(tile_to_shape(AtomS8{}, Shape<_64, Int<512>>{}));
+    extern __shared__ char smem[];
     E4M3 *kv = reinterpret_cast<E4M3 *>(smem);
     // The two 64-key slots and their two 64x64 probability tiles stay live
     // until both PV products have consumed them. The WO-A store reuses the arena.
     constexpr int tile_bytes = 64 * 512;
     E4M3 *p0 = kv + 2 * tile_bytes;
     E4M3 *p1 = p0 + 4096;
-    auto* masks = reinterpret_cast<uint32_t*>(p1 + 4096);
-    auto* change = masks + 8;
+    int *ids = reinterpret_cast<int *>(p1 + 4096);
+    unsigned *masks = reinterpret_cast<unsigned *>(ids + 128);
+    unsigned *change = masks + 4;
     // Both tiles follow the sequential online maximum and probability scaling.
     float *part0 = reinterpret_cast<float *>(change + 2);
     float *part1 = part0 + 128;
@@ -1264,73 +970,19 @@ __device__ __forceinline__ bool verify_swa128_body(Params p, char* smem, int tok
     float *max1 = max0 + 64;
     float *factor = max1 + 64;
     float *inverse = factor + 64;
-    const int tid = threadIdx.x, lane = tid & 31;
-    const int wp = SplitHeads ? UNIF(tid >> 5) : tid >> 5;
+    const int tok = blockIdx.x, tid = threadIdx.x, wp = tid >> 5, lane = tid & 31;
     const int qw = (wp & 1) | ((wp & 2) << 1) | ((wp & 4) >> 1);
     const int wm = qw & 3, wn = qw >> 2, mi = lane >> 2;
     const int r0 = wm * 16 + mi, r1 = r0 + 8;
+    prepare_indices<true>(p, tok, ids, 128, tid, masks);
+    __syncthreads();
     auto sk0 = make_tensor(make_smem_ptr(kv), KLayout{});
     auto sk1 = make_tensor(make_smem_ptr(kv + tile_bytes), KLayout{});
     auto pp0 = make_tensor(make_smem_ptr(p0), typename Traits::LayoutP{});
     auto pp1 = make_tensor(make_smem_ptr(p1), typename Traits::LayoutP{});
-
-    // Four warps copy each tile. One lane loads each row ID, then the
-    // four copying lanes share it by shuffle. The QK wait publishes both
-    // the KV tiles and the warp validity masks.
-    constexpr int RowsPerWarp = 16, LanesPerRow = 4;
-    constexpr int RowsPerPass = 32 / LanesPerRow;
-    const auto* pool = static_cast<const uint8_t*>(p.kv);
-    const int* index = p.indices + int64_t(tok) * p.stride_indices_s_q;
-    const int length = p.topk_length ? max(0, min(128, p.topk_length[tok])) : 128;
-    const int pos = wp * RowsPerWarp + lane;
-    const int selected = lane < RowsPerWarp && pos < length ? index[pos] : -1;
-    const bool valid = unsigned(selected) < unsigned(p.num_blocks * p.page_block_size);
-    const int checked = valid ? selected : -1;
-    const uint32_t bitmap = __ballot_sync(0xffffffffu, valid);
-    if (lane == 0) masks[wp] = bitmap;
-    bool copied_bulk = false;
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-    if constexpr (Bulk16) {
-        const int first = __shfl_sync(0xffffffffu, checked, 0);
-        const int last = __shfl_sync(0xffffffffu, checked, RowsPerWarp - 1);
-        const int delta = last - first;
-        if ((bitmap & 0xffffu) == 0xffffu && (delta == 15 || delta == -15)) {
-            const int stride = delta > 0 ? 1 : -1;
-            const bool adjacent = lane >= RowsPerWarp || checked == first + stride * lane;
-            if (__all_sync(0xffffffffu, adjacent)) {
-                const int start = UNIF(min(first, last));
-                // All 16 physical rows are valid. An ascending bulk copy
-                // covers the same selected rows for either direction.
-                using Copy = cute::PPU0015_AIU_LOAD<Int<RowsPerWarp * 64 * 8>,
-                                                    uint8_t, false, RowsPerWarp, 64>;
-                AiuDesc descriptor;
-                descriptor.init(pool, p.num_blocks * p.page_block_size, 512, 512);
-                auto* target = kv + (wp / 4) * tile_bytes + (wp & 3) * RowsPerWarp * 64;
-                CUTE_UNROLL
-                for (int cube = 0; cube < 8; ++cube)
-                    Copy::copy(target + cube * 4096, pool, descriptor, cube * 64, start);
-                copied_bulk = true;
-            }
-        }
-    }
-#endif
-    auto stage = make_tensor(make_smem_ptr(kv + (wp / 4) * tile_bytes), KLayout{});
-    if (!copied_bulk) {
-        CUTE_UNROLL
-        for (int i = 0; i < RowsPerWarp; i += RowsPerPass) {
-            const int subrow = i + lane / LanesPerRow;
-            const int row = (wp & 3) * RowsPerWarp + subrow;
-            const int id = __shfl_sync(0xffffffffu, checked, subrow);
-            const auto* data = pool + (id < 0 ? 0 : int64_t(id) * 512);
-            CUTE_UNROLL
-            for (int j = 0; j < 32 / LanesPerRow; ++j) {
-                const int dim = ((lane % LanesPerRow) + LanesPerRow * j) * 16;
-                cute::PPU_CP_ASYNC_CACHEGLOBAL_ZFILL<cute::uint128_t>::copy(
-                    *reinterpret_cast<const cute::uint128_t*>(data + dim),
-                    *reinterpret_cast<cute::uint128_t*>(&stage(row, dim)), id >= 0);
-            }
-        }
-    }
+    issue_k<true, true>(p, sk0, ids, tid, static_cast<const uint8_t *>(p.kv));
+    cute::cp_async_fence();
+    issue_k<true, true>(p, sk1, ids + 64, tid, static_cast<const uint8_t *>(p.kv));
     cute::cp_async_fence();
     typename Traits::MmaQK mma;
     auto qs = mma.get_slice(qw * 32 + lane);
@@ -1356,32 +1008,27 @@ __device__ __forceinline__ bool verify_swa128_body(Params p, char* smem, int tok
                     addr_base + tile * 2048 + (idx / 2) * 256 + (idx & 1) * 2 + n * 128, 32, 1);
     };
     CUTE_UNROLL
-    for (int kk = 0; kk < ResidentQ; ++kk)
+    for (int kk = 0; kk < 16; ++kk)
         load_q(kk);
     cute::cp_async_wait<0>();
     __syncthreads();
-    constexpr int KeyLead = SplitHeads ? 1 : 2;
     CUTE_UNROLL
-    for (int i = 0; i < KeyLead; ++i) {
+    for (int i = 0; i < 2; ++i) {
         load_k(k0, i, 0, base);
         load_k(k1, i, 1, base);
     }
     CUTE_UNROLL
     for (int i = 0; i < 16; ++i) {
-        // Feed the rest of Q once, ahead of both K64 products.
-        const int next_q = i + 3;
-        if (next_q >= ResidentQ && next_q < 16) load_q(next_q);
-        if (i + KeyLead < 16) {
-            load_k(k0, i + KeyLead, 0, base);
-            load_k(k1, i + KeyLead, 1, base);
+        if (i + 2 < 16) {
+            load_k(k0, i + 2, 0, base);
+            load_k(k1, i + 2, 1, base);
         }
         cute::gemm(mma, q(_, _, i), k0(_, _, i), score0);
         cute::gemm(mma, q(_, _, i), k1(_, _, i), score1);
     }
     // Handle ragged lengths and invalid physical rows in either tile.
     auto apply_mask = [&](auto &scores, int tile) {
-        const uint32_t lo = UNIF(masks[4 * tile] | (masks[4 * tile + 1] << 16));
-        const uint32_t hi = UNIF(masks[4 * tile + 2] | (masks[4 * tile + 3] << 16));
+        const auto lo = UNIF(masks[2 * tile]), hi = UNIF(masks[2 * tile + 1]);
         if ((lo & hi) != 0xffffffffu) {
             CUTE_UNROLL
             for (int e = 0; e < 16; ++e) {
@@ -1393,58 +1040,29 @@ __device__ __forceinline__ bool verify_swa128_body(Params p, char* smem, int tok
     };
     apply_mask(score0, 0);
     apply_mask(score1, 1);
-    if constexpr (HalfPV) {
-        WindowScoreMaximum<decltype(score0), decltype(score1)> scores{score0, score1};
-        flashmla_fp8_std::reduce_score_max<Traits, 64, 16>(scores, part1, lane, wn, r0, r1);
-    } else {
-        flashmla_fp8_std::reduce_score_max<Traits, 64, 16>(score0, part0, lane, wn, r0, r1);
-        flashmla_fp8_std::reduce_score_max<Traits, 64, 16>(score1, part1, lane, wn, r0, r1);
-    }
-    publish_tsm();
-    auto gauge = [&](int head) {
-        return fmaxf(NEG_INF, ceilf(fmaxf(part1[head], part1[64 + head]) * p.sm_scale_log2)) + 2.f;
-    };
-    if constexpr (HalfPV) {
-        // Both score tiles share their maximum. Each QK warp reads it
-        // directly and reduces the two tiles' lane sums together.
-        const float mx0 = gauge(r0), mx1 = gauge(r1);
-        float2 left, right;
-        publish_pv_fragments<Traits, 64, 16, false, true>(
-            score0, p0, part0, lane, wm, wn, r0, r1, mx0, mx1, p.sm_scale_log2, &left);
-        publish_pv_fragments<Traits, 64, 16, false, true>(
-            score1, p1, part1, lane, wm, wn, r0, r1, mx0, mx1, p.sm_scale_log2, &right);
-        float x = left.x + right.x, y = left.y + right.y;
-        x += __shfl_xor_sync(0xffffffffu, x, 1);
-        x += __shfl_xor_sync(0xffffffffu, x, 2);
-        y += __shfl_xor_sync(0xffffffffu, y, 1);
-        y += __shfl_xor_sync(0xffffffffu, y, 2);
-        if ((lane & 3) == 0) {
-            part0[wn * 64 + r0] = x;
-            part0[wn * 64 + r1] = y;
-        }
-    } else {
-        if (tid < 64) {
-            const float first = fmaxf(NEG_INF, ceilf(fmaxf(part0[tid], part0[64 + tid]) * p.sm_scale_log2));
-            const float second = ceilf(fmaxf(part1[tid], part1[64 + tid]) * p.sm_scale_log2);
-            const float second_or_first = fmaxf(first, second);
-            const float sc = first == NEG_INF ? 1.f : exp2f(first - second_or_first);
-            max0[tid] = first;
-            max1[tid] = second_or_first;
-            factor[tid] = sc;
-            const auto bits = __ballot_sync(0xffffffff, sc != 1.f);
-            if (!lane) change[wp] = bits;
-        }
-        __syncthreads();
-        publish_pv_fragments<Traits, 64, 16>(score0, p0, part0, lane, wm, wn, r0, r1,
-                                             max0[r0], max0[r1], p.sm_scale_log2);
-        publish_pv_fragments<Traits, 64, 16>(score1, p1, part1, lane, wm, wn, r0, r1,
-                                             max1[r0], max1[r1], p.sm_scale_log2);
-    }
-    publish_tsm();
+    flashmla_fp8_std::reduce_score_max<Traits, 64, 16>(score0, part0, lane, wn, r0, r1);
+    flashmla_fp8_std::reduce_score_max<Traits, 64, 16>(score1, part1, lane, wn, r0, r1);
+    __syncthreads();
     if (tid < 64) {
-        const float first = part0[tid] + part0[64 + tid];
-        const float sum = HalfPV ? first : first * factor[tid] + (part1[tid] + part1[64 + tid]);
-        const float peak = HalfPV ? gauge(tid) : max1[tid];
+        const float m0 = fmaxf(NEG_INF, ceilf(fmaxf(part0[tid], part0[64 + tid]) * p.sm_scale_log2));
+        const float m1 = fmaxf(m0, ceilf(fmaxf(part1[tid], part1[64 + tid]) * p.sm_scale_log2));
+        const float sc = m0 == NEG_INF ? 1.f : exp2f(m0 - m1);
+        max0[tid] = m0;
+        max1[tid] = m1;
+        factor[tid] = sc;
+        const auto bits = __ballot_sync(0xffffffff, sc != 1.f);
+        if (!lane)
+            change[wp] = bits;
+    }
+    __syncthreads();
+    publish_pv_fragments<Traits, 64, 16>(score0, p0, part0, lane, wm, wn, r0, r1, max0[r0], max0[r1],
+                                         p.sm_scale_log2);
+    publish_pv_fragments<Traits, 64, 16>(score1, p1, part1, lane, wm, wn, r0, r1, max1[r0], max1[r1],
+                                         p.sm_scale_log2);
+    __syncthreads();
+    if (tid < 64) {
+        const float sum = (part0[tid] + part0[64 + tid]) * factor[tid] + (part1[tid] + part1[64 + tid]);
+        const float peak = max1[tid];
         float den = sum;
         if (p.attn_sink)
             den += exp2f(p.attn_sink[tid] * 1.4426950408889634f - peak + LOG2_P_SCALE);
@@ -1456,180 +1074,40 @@ __device__ __forceinline__ bool verify_swa128_body(Params p, char* smem, int tok
     auto rp = ps.partition_fragment_A(pp0);
     auto gout = make_tensor(make_gmem_ptr(static_cast<cutlass::bfloat16_t *>(nullptr)), Shape<_64, Int<512>>{},
                             GenRowMajor{});
-    if constexpr (SplitHeads) {
-        static_assert(!HalfPV);
-        // The two 32-head groups share the same KV and scores. Keeping one
-        // FP32 numerator live at a time allows three resident CTAs.
-        auto* epilogue = reinterpret_cast<char*>(inverse + 64);
-        const bool rescale = UNIF(change[0] | change[1]) != 0;
-        CUTE_UNROLL
-        for (int group = 0; group < 2; ++group) {
-            constexpr int HalfProbabilityTile = 32 * 64;
-            auto partial = make_tensor<float>(Shape<_8, _2, _4>{});
-            clear(partial);
-            accumulate_pv_direct<32, true>(kv, p0 + group * HalfProbabilityTile, rp, mpv, partial);
-            if (rescale) {
-                CUTE_UNROLL
-                for (int m = 0; m < 2; ++m) {
-                    const int head = group * 32 + m * 16 + mi;
-                    const float f0 = factor[head], f1 = factor[head + 8];
-                    CUTE_UNROLL
-                    for (int n = 0; n < 4; ++n) {
-                        CUTE_UNROLL
-                        for (int e = 0; e < 8; ++e)
-                            partial(e, m, n) *= ((e >> 1) & 1) ? f1 : f0;
-                    }
-                }
-            }
-            accumulate_pv_direct<32, true>(kv + tile_bytes, p1 + group * HalfProbabilityTile, rp, mpv, partial);
-            __syncthreads();
-            float row_scales[4];
-            CUTE_UNROLL
-            for (int g = 0; g < 4; ++g) row_scales[g] = inverse[group * 32 + g * 8 + mi];
-            store_channelwise_fragment<4>(p, tok, group, partial, row_scales, epilogue, wp, lane);
-            if (group == 0) __syncthreads();
-        }
-        return false;
-    }
-    auto acc = [&] {
-        if constexpr (HalfPV) return make_tensor<uint32_t>(Shape<_4, _4, _4>{});
-        else return ps.partition_fragment_C(gout);
-    }();
+    auto acc = ps.partition_fragment_C(gout);
     clear(acc);
-    if constexpr (HalfPV) {
-        accumulate_pv_64_heads<true>(kv, p0, rp, mpv, acc);
-        accumulate_pv_64_heads<true>(kv + tile_bytes, p1, rp, mpv, acc);
-    } else {
-        accumulate_pv_direct<64, true>(kv, p0, rp, mpv, acc);
-        if (UNIF(change[0] | change[1]))
-            flashmla_fp8_std::rescale_output<Traits, 64>(acc, factor, mi);
-        accumulate_pv_direct<64, true>(kv + tile_bytes, p1, rp, mpv, acc);
-    }
-    publish_tsm();
+    accumulate_pv_direct<64, true>(kv, p0, rp, mpv, acc);
+    if (UNIF(change[0] | change[1]))
+        flashmla_fp8_std::rescale_output<Traits, 64>(acc, factor, mi);
+    accumulate_pv_direct<64, true>(kv + tile_bytes, p1, rp, mpv, acc);
+    __syncthreads();
     float rs[8];
     CUTE_UNROLL
     for (int g = 0; g < 8; ++g)
         rs[g] = inverse[g * 8 + mi];
-    // The packed small-window path reads inverse after its staging barrier.
-    // Packed writeback overwrites the retired KV slots. Its row scales
-    // are outside that range and are already visible after PV retirement.
-    if constexpr (!InlineRetry && !PackedTsmPublication) __syncthreads();
-    return store_prepared_channelwise_output<HalfPV>(p, tok, 0, acc, rs, smem, wp, lane, inverse);
-}
-
-__device__ __forceinline__ bool block_woa_overflow(bool overflow, char* smem) {
-    // The packed SWA path leaves the end of its shared arena free.
-    auto* votes = reinterpret_cast<uint32_t*>(smem + Shared - 16);
-    const int tid = threadIdx.x;
-    if ((tid & 31) == 0)
-        reinterpret_cast<uint8_t*>(votes)[tid / 32] = overflow;
     __syncthreads();
-    return UNIF(votes[0] | votes[1]) != 0;
+    store_prepared_channelwise_output(p, tok, 0, acc, rs, smem, wp, lane);
 }
 
-template<bool HalfPV = false, bool SplitHeads = false, bool Bulk16 = false, bool InlineRetry = false, int ResidentQ = 16, bool ScopedTsm = false>
-__global__ __launch_bounds__(Threads, (HalfPV && !InlineRetry) || SplitHeads ? 3 : 2) void verify_swa128(Params p) {
-    extern __shared__ char smem[];
-    const bool overflow = verify_swa128_body<HalfPV, SplitHeads, Bulk16, ResidentQ, InlineRetry, ScopedTsm>(p, smem, blockIdx.x);
-    if constexpr (InlineRetry) {
-        static_assert(HalfPV && !SplitHeads);
-        if (block_woa_overflow(overflow, smem))
-            verify_swa128_body<false>(p, smem, blockIdx.x);
-    }
-}
-
-template<bool WiderCube = false>
-__device__ __forceinline__ void load_verify_key_panels(uint32_t* first, uint32_t* second, int address) {
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-    asm volatile(
-        "ppu.tc02.ldmatrix.swzl.sync.bulk.tensor.m8n8.x4.b16 {%0,%1,%2,%3}, [%8], %10,%11,%12;"
-        "ppu.tc02.ldmatrix.swzl.sync.bulk.tensor.m8n8.x4.b16 {%4,%5,%6,%7}, [%9], %10,%11,%12;"
-        : "=&r"(first[0]), "=&r"(first[1]), "=&r"(first[2]), "=&r"(first[3]),
-          "=&r"(second[0]), "=&r"(second[1]), "=&r"(second[2]), "=&r"(second[3])
-        : "l"(address), "l"(address + (WiderCube ? 256 : 128)),
-          "r"(WiderCube ? 64 : 32), "r"(1), "n"(WiderCube ? 0 : 1));
-#else
-    constexpr int Lbo = WiderCube ? 64 : 32;
-    PPU_LDM(first, address, Lbo, 1);
-    PPU_LDM(second, address + (WiderCube ? 256 : 128), Lbo, 1);
-#endif
-}
-
-
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-template<int Rows>
-__device__ __forceinline__ void copy_snapshot_stripe(void* destination, const void* source) {
-    const auto target = cute::cast_smem_ptr_to_uint(destination);
-    asm volatile(
-        "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.linear.b8"
-        " [%0], [%1], {%2,%3,%4}, {%2,%3,%4}, {%5,%6}, {%7,%7,%7}, %7;"
-        :: "r"(target), "l"(source), "r"(128), "r"(Rows), "r"(1),
-           "l"(uint64_t(128)), "l"(uint64_t(128 * Rows)), "r"(0) : "memory");
-}
-
-__device__ __forceinline__ void copy_prepared_snapshot(int* destination, const int* source) {
-    const int warp = UNIF(threadIdx.x / 32);
-    if (warp == 0) copy_snapshot_stripe<16>(destination, source);
-    if (warp == 1) copy_snapshot_stripe<4>(destination + 512, source + 512);
-    if (warp == 2) copy_snapshot_stripe<1>(destination + 640, source + 640);
-}
-
-__device__ __forceinline__ void copy_query_tail(void* destination, const void* source) {
-    constexpr int Width = 128, Rows = 96;
-    const auto target = cute::cast_smem_ptr_to_uint(destination);
-    asm volatile(
-        "ppu.cp.async.aiu.bulk.tensor.shared.global.2d.tile.padz.linear.b8"
-        " [%0], [%1], {%2,%3,%4}, {%2,%3,%4}, {%5,%6}, {%7,%7,%7}, %7;"
-        :: "r"(target), "l"(source), "r"(Width), "r"(Rows), "r"(1),
-           "l"(uint64_t(Width)), "l"(uint64_t(Width * Rows)), "r"(0) : "memory");
-}
-#endif
-
-template<class QFragment>
-__device__ __forceinline__ void load_compact_verify_q(
-    QFragment& q, const Params& p, int token, int head_tile, int head_lane, int lane, int k) {
-    const auto* row = static_cast<const uint8_t*>(p.q) + int64_t(token) * p.stride_q_s_q;
-    const auto* words = reinterpret_cast<const uint32_t*>(row);
-    auto* fragment = reinterpret_cast<uint32_t*>(&q(0, 0, k));
-    CUTE_UNROLL
-    for (int j = 0; j < 4; ++j) {
-        const int head = head_tile * 16 + head_lane + (j & 1) * 8;
-        const int slice = k * 2 + j / 2;
-        fragment[j] = words[(slice * 64 + head) * 4 + (lane & 3)];
-    }
-}
-
-template<bool Norm, bool FlatCache, bool Channelwise = false, bool ThreeStage = false, bool Prepared = false, bool RotatedQuery = false, bool Scheduled = false, int GuardMargin = -1, bool PrepareHere = false, bool HalfPV = false, bool CompactVerify = false, bool WideVerify = false, bool LaneSum = false, bool WideFusedKeys = false, ProbabilityLayout PLayout = ProbabilityLayout::Interleaved, bool BalanceKV = false, bool BoostInitialGauge = false, bool FoldWoaScale = false, bool PeelFirst = false, bool LargeWideKV = false, bool KnownComplete = false, bool DeepVLookahead = false, WideStageRotation StageRotation = WideStageRotation::None, int GaugeLead = 0, bool UseNativePrologue = true, bool SequentialPV = false, int ColumnVLead = 0, bool BulkQueryCopy = false, bool BulkSnapshot = false, PVWarpRotation RotatePV = PVWarpRotation::None, bool InterleaveKV = false, bool WholeGatherRow = false, int InitialKeyLead = 2, bool PrefetchResidentQuery = false, SparsePrefetch Prefetch = SparsePrefetch::None, bool AtomicClipVote = false>
-__device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int* refresh_out, char* smem, int retry_token) {
-    constexpr int BM = 64, DQK = 512, DenseThreads = WideVerify ? 512 : Threads, BlockN = WideVerify ? 128 : 64;
-    constexpr int PackedPrefix = CompactVerify ? 10 : 16;
-    constexpr bool WiderCube = WideVerify || (LaneSum && !HalfPV) || WideFusedKeys;
-    static_assert(!WiderCube || (Scheduled && Prepared && RotatedQuery));
-    // The one-CTA wide verify path has space for all 16 rotated Q fragments.
-    constexpr int QueryPrefix = WideVerify ? 16 : ResidentQChunks;
-    constexpr int LogicalHeads = 64, Prefix = ThreeStage ? (HalfPV ? PackedPrefix : QueryPrefix) : 4;
-    constexpr bool RefillDuringPV = CompactVerify && (!WiderCube || LargeWideKV);
-    constexpr bool TwoKVSlots = CompactVerify || WideVerify;
-    constexpr int Stages = ThreeStage && !TwoKVSlots ? 3 : 2;
-    static_assert(!CompactVerify || (HalfPV && Prepared && Scheduled && RotatedQuery));
-    static_assert(!BalanceKV || (CompactVerify && !WiderCube));
-    static_assert(!LargeWideKV || (WiderCube && CompactVerify && HalfPV && PeelFirst));
-    static_assert(Prefetch == SparsePrefetch::None || (LargeWideKV && CompactVerify && !PrepareHere));
-    static_assert(!KnownComplete || (WideVerify && !PrepareHere));
-    static_assert(!WideVerify || (!HalfPV && Prepared && Scheduled && RotatedQuery && GuardMargin == 4));
+template<bool Norm, bool FlatCache, bool Channelwise = false, bool ThreeStage = false, bool Prepared = false, bool RotatedQuery = false, bool Scheduled = false, int GuardMargin = -1, bool Prefill = false, bool HalfPV = false, bool StreamingPrefill = false, bool K32Prefill = false>
+__device__ __forceinline__ void mega_fp8_attention_body(Params p, int n_tiles, int retry_token = -1) {
+    static_assert(!HalfPV || (Prefill && Channelwise && FlatCache && !Norm && GuardMargin >= 0));
+    static_assert(!StreamingPrefill || (HalfPV && !ThreeStage && !Prepared && !RotatedQuery && !Scheduled));
+    static_assert(!K32Prefill || (Prefill && !HalfPV && !StreamingPrefill));
+    constexpr int BM = 64, DQK = 512, DenseThreads = Threads, BlockN = 64;
+    constexpr int LogicalHeads = 64, Prefix = StreamingPrefill ? 0 : ThreeStage ? ResidentQChunks : 4;
+    constexpr int Stages = StreamingPrefill ? 1 : ThreeStage ? 3 : 2;
     constexpr bool EarlyKV = Scheduled && Prepared && RotatedQuery;
-    static_assert(PLayout == ProbabilityLayout::Interleaved ||
-                  (GuardMargin == 4 && EarlyKV));
-    static_assert(PLayout != ProbabilityLayout::Split || CompactVerify);
+    constexpr bool PrefillEarlyKV = Prefill && !K32Prefill && Channelwise && FlatCache && !Norm && !StreamingPrefill;
     static_assert(!(Prepared || RotatedQuery) || ThreeStage);
     static_assert(!ThreeStage || (Channelwise && FlatCache && !Norm));
-    // The host selects this prepared schedule only for H64, SWA128 + top-512.
-    constexpr int VerifyMain = 128, VerifyExtra = 512, VerifyPitch = 672;
-    const int h_q = EarlyKV ? BM : p.h_q;
+    static_assert(!Prefill || GuardMargin < 0 || (Channelwise && FlatCache && !Norm),
+                  "Guarded prefill requires the channelwise flat output path");
+    const int h_q = p.h_q;
     const float qk_scale_log2 = p.sm_scale_log2;
     using Traits = Fp8SparsePrefillTraits<BM, DenseThreads, BlockN>;
     constexpr int BN = BlockN;
-    constexpr bool SingleTile = BlockN == 128 && !WideVerify;
+    constexpr bool SingleTile = BlockN == 128;
     constexpr bool COMPACT = Traits::Compact;
     static_assert(LogicalHeads == BM || (BM == 16 && LogicalHeads == 8),
         "supported partial head tile");
@@ -1645,79 +1123,42 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
     using LayoutK8 = decltype(tile_to_shape(AtomS8{}, Shape<Int<BN>, Int<DQK>>{}));
 
     constexpr bool Guarded = GuardMargin >= 0;
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-    constexpr bool BulkQuery = BulkQueryCopy && !WideVerify;
-    constexpr bool ReuseNextKVSlotForQ = PrefetchResidentQuery;
-    constexpr int NativePrefix = BulkQueryCopy && WideVerify ? 8 : 0;
-#else
-    constexpr bool BulkQuery = false;
-    constexpr bool ReuseNextKVSlotForQ = false;
-    constexpr int NativePrefix = 0;
-#endif
-    constexpr int CompactCachedQ = 4;
-    static_assert(!ReuseNextKVSlotForQ || (CompactVerify && EarlyKV && !PrepareHere && Stages == 2));
-    static_assert(!BulkQuery || (EarlyKV && Prefix == 10 && !WideVerify));
+    extern __shared__ char smem[];
     // Alternate the live operand buffers between two shared-memory group
     // offsets. The full-size output tile reuses the unshifted allocation.
-    constexpr bool ShiftOperands = !ThreeStage && Channelwise && FlatCache && !Norm;
+    constexpr bool ShiftOperands = !StreamingPrefill && !ThreeStage && Channelwise && FlatCache && !Norm;
     constexpr int ShiftBytes = 2048;
     static_assert(BaseShared + BM * sizeof(float) + ValidityWords * sizeof(uint32_t) + ShiftBytes <= Shared);
-    // Rotate aligned operand origins without splitting matrix loads across TSM groups.
-    constexpr bool RotateWideKV = StageRotation != WideStageRotation::None;
-    constexpr int WideShiftBytes = RotateWideKV ? 1024 : 0;
-    // Use groups of 39 blocks for the BS256 launch on M890P.
-    const unsigned phase = StageRotation == WideStageRotation::LaunchGroup ? blockIdx.x / 39 : blockIdx.x;
-    const int shift = int(phase & 1) * (ShiftOperands ? ShiftBytes : WideShiftBytes);
-    char* operands = smem + shift;
+    // Rotate the physical TSM group origin while preserving every logical warp.
+    const int stream_shift = StreamingPrefill ? UNIF(int(blockIdx.x & 1)) * StreamingPhaseShift : 0;
+    char* operands = smem + (ShiftOperands ? int(blockIdx.x & 1) * ShiftBytes : stream_shift);
     auto* storage = reinterpret_cast<E4M3*>(operands);
-    E4M3* pK = ThreeStage ? storage : storage + QTILE;
+    E4M3* pK = ThreeStage || StreamingPrefill ? storage : storage + QTILE;
+    // Compact startup Q-prefix aliases KV0 until every warp has loaded it.
     E4M3* pQ = ThreeStage ? storage + 2 * KTILE : storage;
     E4M3* qTail = pK + Stages * KTILE;
-    E4M3* pP = ThreeStage ? qTail + BM * (DQK - Prefix * 32) : pK + (SingleTile ? 1 : 2) * KTILE;
+    E4M3* pP = ThreeStage || StreamingPrefill ? qTail + BM * (DQK - Prefix * 32) : pK + (SingleTile ? 1 : 2) * KTILE;
     int* sIdx = reinterpret_cast<int*>(pP + BM * BN);
-    constexpr int PreparedCapacity = CompactVerify ? VerifyPitch : ThreeStageMaxIndices + 32;
+    constexpr int PreparedCapacity = ThreeStageMaxIndices + 32;
     float* sf = reinterpret_cast<float*>(sIdx + (Prepared ? PreparedCapacity :
-        ThreeStage ? ThreeStageMaxIndices : Traits::MaxTopk));
-    constexpr int ScoreParts = ThreeStage ? Traits::QKWarpN : 4;
-    // The final lane-sum reduction reuses the retired maxima in the wide CTA.
-    static_assert(!RotateWideKV || (LargeWideKV && Guarded && LaneSum && DenseThreads == 256));
-    constexpr int MaxScratchParts = RotateWideKV ? 1 : 2;
-    float* sPmax = sf;
-    float* sPsum = sf + (MaxScratchParts - 1) * ScoreParts * BM;
-    float* sRunMax = sf + MaxScratchParts * ScoreParts * BM;
+        ThreeStage || StreamingPrefill ? ThreeStageMaxIndices : Traits::MaxTopk));
+    constexpr int ScoreParts = ThreeStage || StreamingPrefill ? Traits::QKWarpN : 4;
+    float *sPmax = sf, *sPsum = sf + ScoreParts * BM, *sRunMax = sf + 2 * ScoreParts * BM;
     float *sRunSum = sRunMax + BM, *sScale = sRunSum + BM;
     int *sFlag = reinterpret_cast<int *>(sScale + BM);
-    constexpr int TwoSlotBytes = Stages * KTILE + BM * (DQK - Prefix * 32) + BM * BN
-        + PreparedCapacity * sizeof(int) + (MaxScratchParts * ScoreParts + 3) * BM * sizeof(float)
-        + sizeof(int) + DenseThreads / 32;
-    constexpr int ClipSlots = (VerifyMain + VerifyExtra) / BN;
-    constexpr int ClipBytes = AtomicClipVote ? ClipSlots * sizeof(unsigned) : 0;
-    static_assert(!AtomicClipVote || (CompactVerify && LargeWideKV && DenseThreads == 256));
-    static_assert(!CompactVerify || TwoSlotBytes + ClipBytes + WideShiftBytes <= CompactVerifyShared);
-    auto* tile_clip = reinterpret_cast<unsigned*>(sFlag + 3);
-    static_assert(!WideVerify || TwoSlotBytes <= WideVerifyShared);
-    constexpr int PrefixOffset = (TwoSlotBytes + 127) & ~127;
-    static_assert(!NativePrefix || (WideVerify && Prepared &&
-        PrefixOffset + NativePrefix * BM * 32 <= WideVerifyShared));
-    E4M3* wide_query = storage + PrefixOffset;
+    constexpr int CompactBytes = Stages * KTILE + BM * (DQK - Prefix * 32) + BM * BN
+        + ThreeStageMaxIndices * sizeof(int) + (2 * ScoreParts + 3) * BM * sizeof(float)
+        + sizeof(int) + (ThreeStageMaxIndices / 32) * sizeof(uint32_t) + 2 * sizeof(unsigned);
+    static_assert(!StreamingPrefill || CompactBytes + StreamingPhaseShift <= StreamingPrefillShared);
 
-    const int tid = threadIdx.x, lane = tid % 32;
-    const int wp = WiderCube ? UNIF(tid / 32) : tid / 32;
-    constexpr bool ShiftPVWarps = RotatePV != PVWarpRotation::None;
-    static_assert(!ShiftPVWarps || (LargeWideKV && HalfPV && CompactVerify));
-    // Stagger the V reads across resident CTAs on M890P. Each logical
-    // PV warp retains its channel coordinates through the output store.
-    const unsigned pv_phase = RotatePV == PVWarpRotation::LaunchGroup
-        ? blockIdx.x / 39 : blockIdx.x ^ (blockIdx.x >> 5);
-    const int pv_warp = ShiftPVWarps ? (wp + int(pv_phase & 3) * 2) & 7 : wp;
+    const int tid = threadIdx.x, wp = tid / 32, lane = tid % 32;
     // Keep head groups adjacent to reuse KV, without the grid.y size limit.
-    const int head_groups = (EarlyKV || COMPACT) ? 1 : h_q / BM;
-    const int q_token = retry_token < 0 ? blockIdx.x / head_groups : retry_token;
-    const int head_group = blockIdx.x % head_groups;
-    const int tile_count = EarlyKV ? (VerifyMain + VerifyExtra) / BN : n_tiles;
-    const int topk_length = tile_count * BN;
-    const int pitch = EarlyKV ? VerifyPitch : int(p.stride_indices_s_q);
-    const int* snapshot = Prepared && !PrepareHere ? p.indices + int64_t(q_token) * pitch : nullptr;
+    const int head_groups = COMPACT ? 1 : h_q / BM;
+    const int q_token = retry_token >= 0 ? retry_token : int(blockIdx.x) / head_groups;
+    const int head_group = retry_token >= 0 ? 0 : int(blockIdx.x) % head_groups;
+
+    const int topk_length = n_tiles * BN;
+    const int* snapshot = Prepared ? p.indices + int64_t(q_token) * p.stride_indices_s_q : nullptr;
     int main_tiles, valid_tiles;
     if constexpr (!Prepared) {
         const int main_length = p.topk_length ? max(0, min(p.topk, p.topk_length[q_token])) : p.topk;
@@ -1726,102 +1167,53 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
         main_tiles = (main_length + BN - 1) / BN;
         valid_tiles = main_tiles + (extra_length + BN - 1) / BN;
     }
-    const int qk_warp = [&] {
-        if constexpr (WideVerify) {
-            // Spread the wide QK key panels across the physical warp groups.
-            // PV and the WO-A store retain their channel and head assignments.
-            return ((wp & 2) >> 1) | ((wp & 8) >> 2) | ((wp & 1) << 2) | ((wp & 4) << 1);
-        }
-        if constexpr ((Prepared && RotatedQuery) || Scheduled)
-            return (wp & 1) | ((wp & 2) << 1) | ((wp & 4) >> 1);
-        return wp;
-    }();
+    // Give complementary QK column tiles to warps two positions apart.
+    // PV and the WO-A store continue to use their original warp assignment.
+    const int qk_warp = (Prepared && RotatedQuery) || Scheduled || (Prefill && !K32Prefill && Channelwise && FlatCache && !Norm)
+        ? (wp & 1) | ((wp & 2) << 1) | ((wp & 4) >> 1) : wp;
     const int wm = qk_warp % 4, wn = qk_warp / 4, mi = lane / 4;
     const int r0 = wm * 16 + mi, r1 = r0 + 8;
     Tensor sQt = make_tensor(make_smem_ptr(pQ), LayoutQ8{});
     Tensor sKt0 = make_tensor(make_smem_ptr(pK), LayoutK8{});
     Tensor sPt = make_tensor(make_smem_ptr(pP), LayoutP8{});
     float* qscale = reinterpret_cast<float*>(operands + BaseShared);
-    uint32_t* validity = ThreeStage ? reinterpret_cast<uint32_t*>(sFlag + 1)
+    uint32_t* validity = ThreeStage || StreamingPrefill ? reinterpret_cast<uint32_t*>(sFlag + 1)
                                     : reinterpret_cast<uint32_t*>(qscale + BM);
-    if constexpr (PrepareHere) {
-        static_assert(EarlyKV && Guarded);
-        validity = reinterpret_cast<uint32_t*>(sIdx + topk_length);
-        prepare_indices<true, DenseThreads>(p, q_token, sIdx, topk_length, tid, validity);
-        __syncthreads();
-        publish_sparse_rows<true, DenseThreads>(p, topk_length, pitch, refresh_out, sIdx, validity,
-                                  q_token, tid, sIdx + pitch - 1);
-        __syncthreads();
-    } else if constexpr (Prepared) {
+    if constexpr (Prepared) {
         // The prepared path receives its snapshot in the index pointer and
         // its pitch in stride_indices_s_q; the original lists were consumed
         // by the producer. Start DMA before BF16-to-FP8 Q packing.
-        static_assert(PreparedCapacity >= VerifyPitch);
-        bool bulk = false;
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-        if constexpr (BulkSnapshot) {
-            static_assert(EarlyKV && VerifyPitch * sizeof(int) == 21 * 128);
-            bulk = (cute::cast_smem_ptr_to_uint(sIdx) & 127) == 0;
-            if (bulk) {
-                if constexpr (WideVerify) {
-                    if (tid < 32) copy_snapshot_stripe<KnownComplete ? 20 : 21>(sIdx, snapshot);
-                } else {
-                    copy_prepared_snapshot(sIdx, snapshot);
-                }
-            }
-        }
-#endif
-        if (!bulk) {
-            for (int i = tid; i < pitch / 4; i += DenseThreads)
-                PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
-                    reinterpret_cast<const cute::uint128_t*>(snapshot)[i],
-                    reinterpret_cast<cute::uint128_t*>(sIdx)[i]);
-        }
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-        if constexpr (NativePrefix) {
-            const int stripe = wp - 1;
-            if (unsigned(stripe) < unsigned(NativePrefix / 4)) {
-                constexpr int Bytes = 4 * BM * 32;
-                const auto* row = static_cast<const uint8_t*>(p.q) + int64_t(q_token) * p.stride_q_s_q;
-                copy_snapshot_stripe<Bytes / 128>(wide_query + stripe * Bytes, row + stripe * Bytes);
-            }
-        }
-#endif
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-        if constexpr (ReuseNextKVSlotForQ) {
-            if (wp == 3) {
-                // The second KV slot is idle while the first tile is gathered.
-                const auto* q = static_cast<const uint8_t*>(p.q) + int64_t(q_token) * p.stride_q_s_q;
-                copy_snapshot_stripe<CompactCachedQ * BM * 32 / 128>(pK + KTILE, q);
-            }
-        }
-#endif
+        static_assert(PreparedCapacity == 800);
+        const int pitch = int(p.stride_indices_s_q);
+        const auto* source = snapshot;
+        for (int i = tid; i < pitch / 4; i += Threads)
+            PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                reinterpret_cast<const cute::uint128_t*>(source)[i],
+                reinterpret_cast<cute::uint128_t*>(sIdx)[i]);
         cute::cp_async_fence();
         validity = reinterpret_cast<uint32_t*>(sIdx + topk_length);
     }
-    if constexpr (ThreeStage) {
+    if constexpr (StreamingPrefill) {
         Tensor tail = make_tensor(make_smem_ptr(qTail), LayoutQ8{});
         SplitQueryTile<Prefix, decltype(sQt)> query{sQt, tail};
-        if constexpr (RotatedQuery && !WideVerify) {
+        prepare_q_unit_compact<BM, Threads, true>(p, q_token, head_group, query, tid);
+    } else if constexpr (ThreeStage) {
+        Tensor tail = make_tensor(make_smem_ptr(qTail), LayoutQ8{});
+        SplitQueryTile<Prefix, decltype(sQt)> query{sQt, tail};
+        if constexpr (RotatedQuery) {
             // Input order is [dimension / 16, head, dimension % 16].
             const auto* row = static_cast<const uint8_t*>(p.q) + int64_t(q_token) * p.stride_q_s_q;
-            if constexpr (BulkQuery) {
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-                if (wp == 0) copy_query_tail(qTail, row + Prefix * 2 * BM * 16);
-#endif
-            } else {
-                CUTE_UNROLL
-                for (int chunk = Prefix * 2 * BM + tid; chunk < BM * DQK / 16; chunk += DenseThreads) {
-                    PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
-                        reinterpret_cast<const cute::uint128_t*>(row)[chunk],
-                        *reinterpret_cast<cute::uint128_t*>(&query(chunk % BM, (chunk / BM) * 16)));
-                }
+            CUTE_UNROLL
+            for (int chunk = Prefix * 2 * BM + tid; chunk < BM * DQK / 16; chunk += Threads) {
+                PPU_CP_ASYNC_CACHEGLOBAL<cute::uint128_t>::copy(
+                    reinterpret_cast<const cute::uint128_t*>(row)[chunk],
+                    *reinterpret_cast<cute::uint128_t*>(&query(chunk % BM, (chunk / BM) * 16)));
             }
             cute::cp_async_fence();
-        } else if constexpr (!RotatedQuery) {
+        } else {
             prepare_q_unit_compact<BM, Threads, true>(p, q_token, head_group, query, tid);
         }
-    } else {
+    } else if constexpr (!PrefillEarlyKV) {
         prepare_q<Norm>(p, q_token, head_group, sQt, qscale, tid);
     }
     if constexpr (!Prepared) {
@@ -1838,7 +1230,7 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
         if constexpr (HalfPV) return make_tensor<uint32_t>(Shape<_4, _4, _4>{});
         else return tpv.partition_fragment_C(gOt);
     }();
-    clear(acc_o);
+    if constexpr (!PrefillEarlyKV) clear(acc_o);
 
     // tile_to_shape(8x64 atom, (rows, cols)) puts cube (r/8, c/64) at
     //   ((c/64)*(rows/8) + r/8)*512 + (r%8)*64 + (c%64)
@@ -1856,19 +1248,14 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
     Tensor rK = tqk.partition_fragment_B(sKt0);
     Tensor rP = tpv.partition_fragment_A(sPt);
 
-    const int main_padded_tiles = EarlyKV ? VerifyMain / BN : (p.topk + BN - 1) / BN;
+    const int main_padded_tiles = (p.topk + BN - 1) / BN;
     int active_tiles;
     auto read_tile_counts = [&](const int* row) {
-        if constexpr (KnownComplete) {
-            main_tiles = VerifyMain / BN;
-            valid_tiles = (VerifyMain + VerifyExtra) / BN;
-        } else if constexpr (Prepared) {
-            const auto* count = row + pitch - 1;
-            const unsigned descriptor = UNIF(static_cast<unsigned>(EarlyKV && !PrepareHere ? __ldg(count) : *count));
-            constexpr int PackedTiles = BN / 64;
-            const auto tile_count_for = [](unsigned tiles) { return int((tiles + PackedTiles - 1) / PackedTiles); };
-            main_tiles = min(tile_count_for(descriptor & 255), main_padded_tiles);
-            valid_tiles = main_tiles + min(tile_count_for((descriptor >> 8) & 255), tile_count - main_padded_tiles);
+        if constexpr (Prepared) {
+            const auto* count = row + p.stride_indices_s_q - 1;
+            const unsigned descriptor = UNIF(static_cast<unsigned>(EarlyKV ? __ldg(count) : *count));
+            main_tiles = min(int(descriptor & 255), main_padded_tiles);
+            valid_tiles = main_tiles + min(int((descriptor >> 8) & 255), n_tiles - main_padded_tiles);
         }
         active_tiles = max(1, valid_tiles);
     };
@@ -1876,29 +1263,11 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
         return valid_tiles == 0 ? 0
             : tile < main_tiles ? tile : main_padded_tiles + tile - main_tiles;
     };
-    auto prefetch_sparse_tile = [&](int t) {
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-        if constexpr (Prefetch != SparsePrefetch::None) {
-            if (t < active_tiles && tid < BN) {
-                const int tile = source_tile(t);
-                if (tile >= main_padded_tiles) {
-                    const int row = __ldg(snapshot + tile * BN + tid);
-                    if (unsigned(row) < unsigned(p.extra_num_blocks * p.extra_page_block_size)) {
-                        auto* address = const_cast<uint8_t*>(static_cast<const uint8_t*>(p.extra_kv)) +
-                            int64_t(row) * DQK;
-                        __ppu_prefetch_KVDx4(address);
-                    }
-                }
-            }
-        }
-#endif
-    };
     auto issue_K = [&](int t) {
-        auto* kv = pK + (t % Stages) * KTILE;
         auto stage = [&] {
-            if constexpr (BalanceKV) return VerifyKVBalanced{kv};
-            else if constexpr (WiderCube) return VerifyKV128<BN>{kv};
-            else return make_tensor(make_smem_ptr(kv), LayoutK8{});
+            auto* data = pK + (t % Stages) * KTILE;
+            if constexpr (StreamingPrefill) return PrefillKV128<BN>{data};
+            else return make_tensor(make_smem_ptr(data), LayoutK8{});
         }();
         const int tile = source_tile(t);
         if constexpr (Channelwise && FlatCache) {
@@ -1908,9 +1277,8 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
                 p.extra_kv && tile >= main_padded_tiles ? p.extra_kv : p.kv);
             if constexpr (Prepared) {
                 const int rows = tile < main_padded_tiles ? p.s_kv : p.extra_num_blocks * p.extra_page_block_size;
-                const int* checked = EarlyKV && !PrepareHere && t == 0 ? snapshot : sIdx;
-                issue_k<true, true, true, BN, DenseThreads, CompactVerify || InterleaveKV, WholeGatherRow>(
-                    p, stage, checked + tile * BN, tid, base, rows);
+                const int* checked = EarlyKV && t == 0 ? snapshot : sIdx;
+                issue_k<true, true, true>(p, stage, checked + tile * BN, tid, base, rows);
             } else {
                 issue_k<true, true>(p, stage, sIdx + tile * BN, tid, base);
             }
@@ -1918,82 +1286,39 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
             issue_k<FlatCache>(p, stage, sIdx + tile * BN, tid);
         }
     };
-    auto issue_prologue_K = [&](int t) {
-#if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
-        if constexpr (UseNativePrologue && ((BalanceKV && PeelFirst) || LargeWideKV)) {
-            constexpr int CubeWidth = LargeWideKV ? 128 : 64;
-            const int tile = source_tile(t);
-            if (tile < main_padded_tiles && (reinterpret_cast<uintptr_t>(p.kv) & (CubeWidth - 1)) == 0) {
-                const int* ids = (t == 0 ? snapshot : sIdx) + tile * BN;
-                const int low = ids[lane], high = ids[lane + 32];
-                const int first = __shfl_sync(0xffffffffu, low, 0);
-                const int last = __shfl_sync(0xffffffffu, high, 31);
-                const bool descending = last < first;
-                const unsigned first_row = unsigned(first);
-                const unsigned step = descending ? -1u : 1u;
-                const bool contiguous = unsigned(low) < unsigned(p.s_kv) &&
-                    unsigned(high) < unsigned(p.s_kv) && unsigned(low) == first_row + step * lane &&
-                    unsigned(high) == first_row + step * (lane + 32);
-                if (__all_sync(0xffffffffu, contiguous)) {
-                    // Keep the K32 products in the original order. Each
-                    // bulk copy reads the rows of one K32 in ascending order.
-                    const int cube = UNIF(tid / 32);
-                    const int lo = UNIF(min(first,last)), hi = lo + 32;
-                    const auto* pool = static_cast<const uint8_t*>(p.kv);
-                    if (cube < 512 / CubeWidth) {
-                        AiuDesc desc;
-                        desc.init(pool, p.s_kv, 512, 512);
-                        auto* target = pK + t * KTILE + cube * 64 * CubeWidth;
-                        const bool front = descending != (BalanceKV && cube >= 4);
-                        using Copy = cute::PPU0015_AIU_LOAD<Int<32 * CubeWidth * 8>, uint8_t,
-                            false, 32, CubeWidth>;
-                        Copy::copy(target, pool, desc, cube * CubeWidth, front ? hi : lo);
-                        Copy::copy(target + 32 * CubeWidth, pool, desc, cube * CubeWidth, front ? lo : hi);
-                    }
-                    return;
-                }
-            }
-        }
-#endif
-        issue_K(t);
-    };
+    if constexpr (PrefillEarlyKV) {
+        // Checked row IDs are published before the first gather. Query
+        // conversion/RoPE uses the separate Q arena while KV0 is in flight.
+        __syncthreads();
+        read_tile_counts(sIdx);
+        issue_K(0);
+        cute::cp_async_fence();
+        prepare_q<false>(p, q_token, head_group, sQt, qscale, tid);
+        clear(acc_o);
+    }
     if constexpr (EarlyKV) {
         // Start the first gather directly from the checked row IDs. Its
         // transfer can overlap the register loads for the rotated Q prefix.
-        read_tile_counts(PrepareHere ? sIdx : snapshot);
-        if constexpr (Prefetch == SparsePrefetch::BeforeSwa)
-            prefetch_sparse_tile(2);
-        issue_prologue_K(0);
+        read_tile_counts(snapshot);
+        issue_K(0);
         cute::cp_async_fence();
     }
-    // Keep four Q fragments resident with the lane-local denominator.
-    // Prefetch the rest of the register prefix ahead of the K32 products.
     if constexpr (RotatedQuery) {
-        if constexpr (CompactVerify && !ReuseNextKVSlotForQ) {
+        // Neighboring lanes read adjacent words of one projected 16-channel
+        // slice. Each QK warp keeps its reusable K32 prefix in A registers
+        // while the query tail and checked row IDs are copied into shared memory.
+        const auto* row = static_cast<const uint8_t*>(p.q) + int64_t(q_token) * p.stride_q_s_q;
+        const auto* words = reinterpret_cast<const uint32_t*>(row);
+        CUTE_UNROLL
+        for (int k = 0; k < Prefix; ++k) {
+            auto* fragment = reinterpret_cast<uint32_t*>(&rQ(0, 0, k));
             CUTE_UNROLL
-            for (int k = 0; k < CompactCachedQ; ++k)
-                load_compact_verify_q(rQ, p, q_token, wm, mi, lane, k);
-        } else if constexpr (!CompactVerify) {
-            // Neighboring lanes read adjacent words of one projected 16-channel
-            // slice. Each QK warp keeps its reusable K32 prefix in A registers
-            // while the query tail and checked row IDs are copied into shared memory.
-            const auto* row = static_cast<const uint8_t*>(p.q) + int64_t(q_token) * p.stride_q_s_q;
-            const auto* words = reinterpret_cast<const uint32_t*>(row);
-            CUTE_UNROLL
-            for (int k = NativePrefix; k < Prefix; ++k) {
-                auto* fragment = reinterpret_cast<uint32_t*>(&rQ(0, 0, k));
-                CUTE_UNROLL
-                for (int j = 0; j < 4; ++j) {
-                    const int head = wm * 16 + mi + (j & 1) * 8;
-                    const int slice = k * 2 + j / 2;
-                    fragment[j] = words[(slice * BM + head) * 4 + (lane & 3)];
-                }
+            for (int j = 0; j < 4; ++j) {
+                const int head = wm * 16 + mi + (j & 1) * 8;
+                const int slice = k * 2 + j / 2;
+                fragment[j] = words[(slice * BM + head) * 4 + (lane & 3)];
             }
         }
-    }
-    if constexpr (AtomicClipVote) {
-        // Each tile starts clear and only warps observing clipping write it.
-        if (tid < ClipSlots) tile_clip[tid] = 0;
     }
     if (tid < BM) {
         sRunMax[tid] = NEG_INF;
@@ -2006,41 +1331,20 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
         cute::cp_async_wait<0>();
     }
     __syncthreads();
-    if constexpr (!EarlyKV) read_tile_counts(sIdx);
+    if constexpr (!EarlyKV && !PrefillEarlyKV) read_tile_counts(sIdx);
     // PV reads the same swizzled KV stage as QK for both head tiles.
     const int vrow = (lane & 3) * 4 + ((lane >> 2) & 3);
     const int vcol = wp * 16 + (lane >> 4) * 4;
     const int voff = (int)(reinterpret_cast<const uint8_t *>(&sKt0(vrow, vcol)) -
                            reinterpret_cast<const uint8_t *>(pK));
-    if constexpr (ReuseNextKVSlotForQ) {
-        CUTE_UNROLL
-        for (int k = 0; k < CompactCachedQ; ++k) {
-            const int slice = k * 2 + lane / 16;
-            const int head = wm * 16 + lane % 16;
-            const auto* from = reinterpret_cast<const cute::uint128_t*>(pK + KTILE) + slice * BM + head;
-            auto* words = reinterpret_cast<uint32_t*>(&rQ(0, 0, k));
-            cute::PPU_U32x4_LDSM_N::copy(*from, words[0], words[1], words[2], words[3]);
-        }
-        __syncthreads();
-    }
     if constexpr (ThreeStage) {
         if constexpr (!EarlyKV) {
             issue_K(0);
             cute::cp_async_fence();
         }
         if (active_tiles > 1) {
-            issue_prologue_K(1);
+            issue_K(1);
             cute::cp_async_fence();
-        }
-    }
-    if constexpr (NativePrefix) {
-        CUTE_UNROLL
-        for (int k = 0; k < NativePrefix; ++k) {
-            const int slice = k * 2 + lane / 16;
-            const int head = wm * 16 + lane % 16;
-            const auto* from = reinterpret_cast<const cute::uint128_t*>(wide_query) + slice * BM + head;
-            auto* words = reinterpret_cast<uint32_t*>(&rQ(0, 0, k));
-            cute::PPU_U32x4_LDSM_N::copy(*from, words[0], words[1], words[2], words[3]);
         }
     }
     if constexpr (Prefix > 0 && !RotatedQuery) {
@@ -2049,62 +1353,51 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
             PPU_LDM((uint32_t *)&rQ(0, 0, k), qtsm0 + (k >> 1) * (BM * 4) + (k & 1) * 2, qk_lbo_a,
                 qk_sbo_a);
     }
-    if constexpr (!ThreeStage) flashmla_fp8_std::prime_kv_pipeline(issue_K);
+    if constexpr (StreamingPrefill) {
+        // Every Q-prefix TSM reader must retire before KV0 overwrites the arena.
+        __syncthreads();
+    }
+    if constexpr (!ThreeStage) {
+        if constexpr (PrefillEarlyKV) {
+            cute::cp_async_wait<0>();
+            __syncthreads();
+        } else {
+            flashmla_fp8_std::prime_kv_pipeline(issue_K);
+        }
+    }
 
     uint32_t full_tiles = 0;
-    if constexpr (WideVerify && !KnownComplete) {
-        const auto* mask = PrepareHere ? validity : reinterpret_cast<const uint32_t*>(snapshot + topk_length);
-        const unsigned descriptor = PrepareHere ? static_cast<unsigned>(sIdx[pitch - 1]) :
-            __ldg(reinterpret_cast<const unsigned*>(snapshot + pitch - 1));
-        bool full = false;
-        if (lane < tile_count) {
-            if (descriptor >> 31) {
-                full = ((descriptor >> (16 + 2 * lane)) & 3u) == 3u;
-            } else {
-                const auto* start = mask + lane * 4;
-                full = (__ldg(start) & __ldg(start + 1) & __ldg(start + 2) & __ldg(start + 3)) == 0xffffffffu;
-            }
-        }
-        full_tiles = __ballot_sync(0xffffffffu, full);
-    } else if constexpr (EarlyKV && !KnownComplete) {
+    if constexpr (EarlyKV) {
         // Each lane examines one tile. Partial tiles continue to mask each
         // score against the two words copied from this same snapshot.
-        const unsigned descriptor = PrepareHere ? static_cast<unsigned>(sIdx[pitch - 1]) :
-            Guarded ? __ldg(reinterpret_cast<const unsigned*>(snapshot + pitch - 1)) : 0;
-        if (PrepareHere || (Guarded && (descriptor >> 31))) {
+        const unsigned descriptor = Guarded ? __ldg(reinterpret_cast<const unsigned*>(
+            snapshot + p.stride_indices_s_q - 1)) : 0;
+        if (Guarded && (descriptor >> 31)) {
             full_tiles = (descriptor >> 16) & 0x3ffu;
         } else {
             const auto* masks = reinterpret_cast<const uint32_t*>(snapshot + topk_length);
-            const uint32_t lo = lane < tile_count ? __ldg(masks + 2 * lane) : 0;
-            const uint32_t hi = lane < tile_count ? __ldg(masks + 2 * lane + 1) : 0;
+            const uint32_t lo = lane < n_tiles ? __ldg(masks + 2 * lane) : 0;
+            const uint32_t hi = lane < n_tiles ? __ldg(masks + 2 * lane + 1) : 0;
             full_tiles = __ballot_sync(0xffffffffu, (lo & hi) == 0xffffffffu);
         }
     }
-    constexpr int Dynamic = 0, Interior = 1, Final = 2, Initial = 3;
+    constexpr int Dynamic = 0, Interior = 1, Final = 2;
     float owner_sum = 0.f;
-    float2 denominator = make_float2(0.f, 0.f);
+    float2 lane_denominator = make_float2(0.f, 0.f);
+    float true_max = -INFINITY;
+    float stat_max[2] = {-INFINITY, -INFINITY};
     auto visit_tile = [&](int t, auto position) {
         constexpr int phase = decltype(position)::value;
-        const bool has_next = phase == Interior || phase == Initial ||
-                              (phase == Dynamic && t + 1 < active_tiles);
+        const bool has_next = phase == Interior || (phase == Dynamic && t + 1 < active_tiles);
 
-        if constexpr (RefillDuringPV) {
-            // Previous tiles publish KV readiness during their last
-            // PV packets. The first tile waits for the prologue.
-            if (phase == Initial || t == 0) {
-                if (has_next) cute::cp_async_wait<1>();
-                else cute::cp_async_wait<0>();
-                __syncthreads();
-            }
-        } else if constexpr (TwoKVSlots) {
-            // The prologue fills both slots. Refill the retired slot once
-            // the current tile has landed and all previous readers finish.
-            if (has_next && t == 0) cute::cp_async_wait<1>();
-            else cute::cp_async_wait<0>();
-            __syncthreads();
-            if (has_next && t > 0) {
-                issue_K(t + 1);
+        if constexpr (StreamingPrefill) {
+            if (t > 0) {
+                // The preceding iteration retired every QK/PV shared reader.
+                // One stage is reused only after that CTA-wide handoff.
+                issue_K(t);
                 cute::cp_async_fence();
+                cute::cp_async_wait<0>();
+                __syncthreads();
             }
         } else if constexpr (ThreeStage) {
             if (has_next) cute::cp_async_wait<1>();
@@ -2119,125 +1412,112 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
             flashmla_fp8_std::prefetch_next_kv(issue_K, t, active_tiles);
         }
 
-        if constexpr (Prefetch == SparsePrefetch::DuringSwa) {
-            if (t == 0) {
-                prefetch_sparse_tile(2);
-                prefetch_sparse_tile(3);
-            }
-        }
-        float2 gauge{};
         Tensor acc_s = tqk.partition_fragment_C(sPt);
         clear(acc_s);
         if (tid < QK_THREADS) {
 // Streamed QK: only a small window of Q/K fragments is live at once, so the
 // per-thread register footprint drops far enough to run 2 CTAs/CU.
-            const int local_q = qtsm0;
-            const int local_k = ktsm0 + (t % Stages) * kstage;
-#define QADDR(kk) (local_q + ((kk) >> 1) * (BM * 4) + ((kk) & 1) * 2)
-#define KADDR(kk) (local_k + ((kk) >> 1) * (BN * 4) + ((kk) & 1) * 2)
-            if constexpr (WideVerify) {
-                static_assert(NFrag == 2);
-                const int base = WiderCube
-                    ? UNIF(int(reinterpret_cast<uintptr_t>(pK) / 16) + wn * 128 + (t % Stages) * kstage)
-                    : UNIF(local_k);
+#define QADDR(kk) (StreamingPrefill && (kk) >= Prefix ? tail_tsm + (((kk) - Prefix) >> 1) * (BM * 4) + (((kk) - Prefix) & 1) * 2 : qtsm0 + ((kk) >> 1) * (BM * 4) + ((kk) & 1) * 2)
+#define KADDR(kk) (ktsm0 + ((t % Stages) * kstage) + ((kk) >> 1) * (BN * 4) + ((kk) & 1) * 2)
+            if constexpr (K32Prefill) {
+                // PPU E4M3 MMA exposes FP32 accumulators but a long dependent
+                // MMA chain loses low score bits. Keep each K32 dot separate
+                // and sum the partials with FP32 arithmetic, so the public
+                // unrounded max_logits retains prefill statistics precision.
+                static_assert(!ThreeStage && !Scheduled);
+                auto load = [&](int k) {
+                    if (k >= Prefix)
+                        PPU_LDM((uint32_t *)&rQ(0, 0, k), QADDR(k), qk_lbo_a, qk_sbo_a);
+                    CUTE_UNROLL
+                    for (int n = 0; n < NFrag; ++n)
+                        PPU_LDM((uint32_t *)&rK(0, n, k), KADDR(k) + n * Traits::QKWarpN * 64,
+                            qk_lbo_b, qk_sbo_b);
+                };
+                Tensor partial = make_tensor_like(acc_s);
+                load(0);
+                load(1);
+                CUTE_UNROLL
+                for (int k = 0; k < NK_QK; ++k) {
+                    if (k + 2 < NK_QK) load(k + 2);
+                    clear(partial);
+                    cute::gemm(mqk, rQ(_, _, k), rK(_, _, k), partial);
+                    CUTE_UNROLL
+                    for (int e = 0; e < ScoreValues; ++e) acc_s(e) += partial(e);
+                }
+            } else if constexpr (Prefill && !StreamingPrefill) {
+                // Bound native-MMA accumulation chains to K64 and promote
+                // eight partial scores with FP32 adds. Larger unnormalized
+                // queries expose a public-max accuracy loss with K128.
+                static_assert(!ThreeStage && !Scheduled);
+                static_assert(NFrag == 2 && Traits::QKWarpN == 2);
+                Tensor partial = make_tensor_like(acc_s);
+                // Lead each K panel by two K32 steps and issue independent
+                // score panels around the next operands' shared-memory loads.
+                constexpr int OperandLead = StreamingPrefill ? 1 : 2;
+                CUTE_UNROLL
+                for (int step = -OperandLead; step < NK_QK; ++step) {
+                    const int next = step + OperandLead;
+                    if (next < NK_QK)
+                        PPU_LDM(reinterpret_cast<uint32_t*>(&rK(0, 0, next)),
+                            KADDR(next), qk_lbo_b, qk_sbo_b);
+                    if (step >= 0) {
+                        if (step % 2 == 0) clear(partial);
+                        cute::gemm(mqk, rQ(_, 0, step), rK(_, 0, step), partial(_, 0, 0));
+                    }
+                    if (next >= Prefix && next < NK_QK)
+                        PPU_LDM(reinterpret_cast<uint32_t*>(&rQ(0, 0, next)),
+                            QADDR(next), qk_lbo_a, qk_sbo_a);
+                    if (next < NK_QK)
+                        PPU_LDM(reinterpret_cast<uint32_t*>(&rK(0, 1, next)),
+                            KADDR(next) + Traits::QKWarpN * 64, qk_lbo_b, qk_sbo_b);
+                    if (step >= 0) {
+                        cute::gemm(mqk, rQ(_, 0, step), rK(_, 1, step), partial(_, 0, 1));
+                        if (step % 2 == 1) {
+                            CUTE_UNROLL
+                            for (int e = 0; e < ScoreValues; ++e) acc_s(e) += partial(e);
+                        }
+                    }
+                }
+            } else if constexpr (StreamingPrefill) {
+                // Lead each panel by two K32 steps, placing the independent
+                // N-panel MMA between the next operand loads.
+                static_assert(Prefix == 0 && NFrag == 2);
+                const int base = UNIF(int(reinterpret_cast<uintptr_t>(pK) / 16) + wn * 128);
+                auto load_key = [&](int k, int panel) {
+                    const int addr = base + (k / 4) * (BN * 8) + (k % 4) * 2
+                        + panel * Traits::QKWarpN * 128;
+                    PPU0015_TSM_LD_SWZL_IMPL<cute::bfloat16_t, false>{}(
+                        reinterpret_cast<int*>(&rK(0, panel, k)), addr, 64, 1, 0);
+                };
                 CUTE_UNROLL
                 for (int step = -2; step < NK_QK; ++step) {
                     const int next = step + 2;
+                    if (next < NK_QK) load_key(next, 0);
+                    if (step >= 0)
+                        cute::gemm(mqk, rQ(_, 0, step), rK(_, 0, step), acc_s(_, 0, 0));
+                    if (next < NK_QK)
+                        PPU_LDM(reinterpret_cast<uint32_t*>(&rQ(0, 0, next)), QADDR(next), qk_lbo_a, qk_sbo_a);
+                    if (next < NK_QK) load_key(next, 1);
+                    if (step >= 0)
+                        cute::gemm(mqk, rQ(_, 0, step), rK(_, 1, step), acc_s(_, 0, 1));
+                }
+            } else if constexpr (Scheduled) {
+                static_assert(ThreeStage && Channelwise && FlatCache && !Norm && NFrag == 2);
+                const int key_base = UNIF(ktsm0 + (t % Stages) * kstage);
+                // Separate the two score panels so each K load leads its consumer by two K32 steps.
+                CUTE_UNROLL
+                for (int step = -2; step < NK_QK; ++step) {
+                    const int next = step + 2;
+                    if (next < NK_QK)
+                        PPU_LDM(reinterpret_cast<uint32_t*>(&rK(0, 0, next)), key_base + (next / 2) * 256 + (next & 1) * 2, 32, 1);
+                    if (step >= 0)
+                        cute::gemm(mqk, rQ(_, 0, step), rK(_, 0, step), acc_s(_, 0, 0));
                     if (next >= Prefix && next < NK_QK) {
                         const int j = next - Prefix;
                         PPU_LDM(reinterpret_cast<uint32_t*>(&rQ(0, 0, next)), tail_tsm + (j / 2) * 256 + (j & 1) * 2, 1, 32);
                     }
-                    CUTE_UNROLL
-                    for (int panel = 0; panel < NFrag; ++panel) {
-                        if (next < NK_QK) {
-                            auto* words = reinterpret_cast<uint32_t*>(&rK(0, panel, next));
-                            if constexpr (WiderCube) {
-                                const int addr = base + (next / 4) * (BN * 8) + (next % 4) * 2 + panel * Traits::QKWarpN * 128;
-                                PPU0015_TSM_LD_SWZL_IMPL<cute::bfloat16_t, false>{}(
-                                    reinterpret_cast<int*>(words), addr, 64, 1, 0);
-                            } else {
-                                PPU_LDM(words, base + (next / 2) * (BN * 4) + (next & 1) * 2 + panel * Traits::QKWarpN * 64,
-                                        32, 1);
-                            }
-                        }
-                        if (step >= 0)
-                            cute::gemm(mqk, rQ(_, 0, step), rK(_, panel, step), acc_s(_, 0, panel));
-                    }
-                }
-            } else if constexpr (Scheduled) {
-                static_assert(ThreeStage && Channelwise && FlatCache && !Norm && NFrag == 2);
-                const int key_base = WiderCube
-                    ? UNIF(int(reinterpret_cast<uintptr_t>(pK) / 16) + wn * 128 + (t % Stages) * kstage)
-                    : UNIF(ktsm0 + (t % Stages) * kstage);
-                auto load_key = [&](uint32_t* words, int k, int panel) {
-                    if constexpr (WiderCube) {
-                        const int addr = key_base + (k / 4) * 512 + (k % 4) * 2 + panel * 256;
-                        PPU0015_TSM_LD_SWZL_IMPL<cute::bfloat16_t, false>{}(
-                            reinterpret_cast<int*>(words), addr, 64, 1, 0);
-                    } else {
-                        const int addr = key_base + (k / 2) * 256 + (k & 1) * 2 + panel * 128;
-                        PPU_LDM(words, addr, 32, 1);
-                    }
-                };
-                // The first tile can prime an extra K fragment before the steady pipeline.
-                constexpr int KLead = CompactVerify && phase == Initial ? InitialKeyLead : 2;
-                CUTE_UNROLL
-                for (int step = KLead > 2 ? -KLead : -2; step < NK_QK; ++step) {
-                    if constexpr (GaugeLead && phase != Initial) {
-                        if (step == NK_QK - GaugeLead) {
-                            // Hide the current row gauge read behind the last K32 products.
-                            const auto* gauges = static_cast<const volatile float*>(sRunMax);
-                            gauge = make_float2(gauges[r0], gauges[r1]);
-                        }
-                    }
-                    const int next = step + 2;
-                    if constexpr (!CompactVerify) {
-                        if (next < NK_QK)
-                            load_key(reinterpret_cast<uint32_t*>(&rK(0, 0, next)), next, 0);
-                    }
-                    if (step >= 0)
-                        cute::gemm(mqk, rQ(_, 0, step), rK(_, 0, step), acc_s(_, 0, 0));
-                    if constexpr (CompactVerify) {
-                        const int k = step + 3;
-                        if (k >= CompactCachedQ && k < Prefix)
-                            load_compact_verify_q(rQ, p, q_token, wm, mi, lane, k);
-                    }
-                    if (next >= Prefix && next < NK_QK) {
-                        const int j = next - Prefix;
-                        auto* words = reinterpret_cast<uint32_t*>(&rQ(0, 0, next));
-                        if constexpr (BulkQuery) {
-                            const int slice = j * 2 + lane / 16;
-                            const int head = wm * 16 + lane % 16;
-                            const auto* source = reinterpret_cast<const cute::uint128_t*>(qTail) + slice * BM + head;
-                            cute::PPU_U32x4_LDSM_N::copy(*source, words[0], words[1], words[2], words[3]);
-                        } else {
-                            PPU_LDM(words, tail_tsm + (j / 2) * 256 + (j & 1) * 2, 1, 32);
-                        }
-                    }
-                    const int next_key = step + KLead;
-                    if (next_key >= 0 && next_key < NK_QK) {
-                        if constexpr (CompactVerify) {
-                            // Issue both loads after the preceding Q fragment.
-                            if constexpr (WiderCube) {
-                                if constexpr (PrefetchResidentQuery && UseNativePrologue && phase == Initial) {
-                                    const int addr = UNIF(key_base + (next_key / 4) * 512 + (next_key % 4) * 2);
-                                    load_verify_key_panels<true>(
-                                        reinterpret_cast<uint32_t*>(&rK(0, 0, next_key)),
-                                        reinterpret_cast<uint32_t*>(&rK(0, 1, next_key)), addr);
-                                } else {
-                                    load_key(reinterpret_cast<uint32_t*>(&rK(0, 0, next_key)), next_key, 0);
-                                    load_key(reinterpret_cast<uint32_t*>(&rK(0, 1, next_key)), next_key, 1);
-                                }
-                            } else {
-                                const int addr = UNIF(local_k) + (next_key / 2) * 256 + (next_key & 1) * 2;
-                                const int first = BalanceKV && next_key >= NK_QK / 2 ? 1 : 0;
-                                load_verify_key_panels(reinterpret_cast<uint32_t*>(&rK(0, first, next_key)),
-                                                       reinterpret_cast<uint32_t*>(&rK(0, 1 - first, next_key)), addr);
-                            }
-                        } else {
-                            load_key(reinterpret_cast<uint32_t*>(&rK(0, 1, next_key)), next_key, 1);
-                        }
-                    }
+                    if (next < NK_QK)
+                        PPU_LDM(reinterpret_cast<uint32_t*>(&rK(0, 1, next)), key_base + (next / 2) * 256 + (next & 1) * 2 + 128, 32, 1);
                     if (step >= 0)
                         cute::gemm(mqk, rQ(_, 0, step), rK(_, 1, step), acc_s(_, 0, 1));
                 }
@@ -2265,9 +1545,10 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
                 auto load = [&](int k) {
                     PPU_LDM((uint32_t *)&rQ(0, 0, k), QADDR(k), qk_lbo_a, qk_sbo_a);
                     CUTE_UNROLL
-                    for (int n = 0; n < NFrag; ++n)
+                    for (int n = 0; n < NFrag; ++n) {
                         PPU_LDM((uint32_t *)&rK(0, n, k), KADDR(k) + n * Traits::QKWarpN * 64,
                             qk_lbo_b, qk_sbo_b);
+                    }
                 };
                 load(0);
                 load(1);
@@ -2293,17 +1574,7 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
 
 #undef QADDR
 #undef KADDR
-            if constexpr (WideVerify) {
-                const int tile = source_tile(t);
-                if (!KnownComplete && (full_tiles & (1u << tile)) == 0) {
-                    CUTE_UNROLL
-                    for (int e = 0; e < ScoreValues; ++e) {
-                        const int word = 2 * (e / 8) + wn / 2;
-                        const int col = (wn & 1) * 16 + (lane % 4) * 2 + ((e >> 2) & 1) * 8 + (e & 1);
-                        if (((UNIF(validity[tile * 4 + word]) >> col) & 1u) == 0) acc_s(e) = -INFINITY;
-                    }
-                }
-            } else if constexpr (Channelwise) {
+            if constexpr (Channelwise) {
                 static_assert(BN == 64 && Traits::QKWarpN == 2);
                 const int tile = source_tile(t);
                 uint32_t valid_low, valid_high;
@@ -2350,22 +1621,63 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
             }
         }
         if constexpr (Guarded) {
-            static_assert(EarlyKV && BM == 64 && QK_THREADS == DenseThreads && !SingleTile);
-            guarded_probability_tile<Traits, BM, ScoreValues, GuardMargin, LaneSum, phase == Final, PLayout,
-                                     HalfPV && WideFusedKeys && !LargeWideKV, GuardMargin == 4 &&
-                                         (WideVerify || BalanceKV || BoostInitialGauge), phase == Initial,
-                                     HalfPV && (BalanceKV || LargeWideKV) && PeelFirst, (GaugeLead > 0),
-                                     CompactVerify && (LargeWideKV || (WideFusedKeys && LaneSum)), AtomicClipVote>(
-                acc_s, acc_o, pP, sPmax, sPsum, sRunMax, owner_sum, denominator, sScale, sFlag,
-                t, wm, wn, lane, r0, r1, qk_scale_log2, gauge, AtomicClipVote ? tile_clip + t : nullptr);
+            static_assert((Scheduled || Prefill) && BM == 64 && QK_THREADS == Threads && !SingleTile);
+            if constexpr (Prefill) {
+                if (tid < QK_THREADS)
+                    flashmla_fp8_std::accumulate_score_max<Traits, ScoreValues>(acc_s, stat_max);
+            }
+            // Prepared rows carry validity in their snapshot. Direct rows keep it
+            // immediately after sFlag, so put their two vote words after the bitmap.
+            auto* votes = reinterpret_cast<unsigned*>(sFlag + 1);
+            if constexpr (StreamingPrefill) {
+                votes = reinterpret_cast<unsigned*>(validity + ThreeStageMaxIndices / 32);
+            } else if constexpr (Prefill && !ThreeStage) {
+                static_assert(BaseShared + BM * sizeof(float) + ValidityWords * sizeof(uint32_t)
+                              + 2 * sizeof(unsigned) <= Shared);
+                votes = reinterpret_cast<unsigned*>(validity + ValidityWords);
+            } else if constexpr (!Prepared) {
+                static_assert(ThreeStageBytes + 2 * sizeof(unsigned) <= 64 * 512 * sizeof(float));
+                votes += ThreeStageMaxIndices / 32;
+            }
+            guarded_probability_tile<Traits, BM, ScoreValues, GuardMargin, StreamingPrefill, StreamingPrefill, phase == Final>(
+                acc_s, acc_o, pP, sPmax, sPsum, sRunMax, owner_sum, lane_denominator, sScale, sFlag, votes,
+                t, wm, wn, lane, r0, r1, qk_scale_log2);
         } else {
             if (tid < QK_THREADS) {
                 if (tid == 0)
                     *sFlag = 0;
 
-                flashmla_fp8_std::reduce_score_max<Traits, BM, ScoreValues>(acc_s, sPmax, lane, wn, r0, r1);
+                if constexpr (Prefill) {
+                    // The shared decode helper starts at a finite -1e30
+                    // exponent sentinel. Public prefill statistics require
+                    // an actual -infinity maximum for a fully masked row.
+                    float maxima[2] = {-INFINITY, -INFINITY};
+                    flashmla_fp8_std::accumulate_score_max<Traits, ScoreValues>(acc_s, maxima);
+                    CUTE_UNROLL
+                    for (int row = 0; row < 2; ++row) {
+                        maxima[row] = fmaxf(maxima[row], __shfl_xor_sync(0xffffffff, maxima[row], 1));
+                        maxima[row] = fmaxf(maxima[row], __shfl_xor_sync(0xffffffff, maxima[row], 2));
+                    }
+                    if ((lane & 3) == 0) {
+                        sPmax[wn * BM + r0] = maxima[0];
+                        sPmax[wn * BM + r1] = maxima[1];
+                    }
+                } else {
+                    flashmla_fp8_std::reduce_score_max<Traits, BM, ScoreValues>(acc_s, sPmax, lane, wn, r0, r1);
+                }
             }
             __syncthreads();
+            if constexpr (Prefill) {
+                if (tid < BM) {
+                    float peak = fmaxf(sPmax[tid], sPmax[BM + tid]);
+                    if constexpr (Traits::QKWarpN == 4) {
+                        peak = fmaxf(peak, fmaxf(sPmax[2 * BM + tid], sPmax[3 * BM + tid]));
+                    }
+                    // Running softmax rounds its exponent upward for E4M3.
+                    // The public prefill maximum is the original scaled score.
+                    true_max = fmaxf(true_max, peak * qk_scale_log2 * float(M_LN2));
+                }
+            }
             if constexpr (!SingleTile) {
                 if (tid < BM)
                     flashmla_fp8_std::update_running_max<Traits, BM>(sPmax, sRunMax, sScale, sFlag, tid, qk_scale_log2);
@@ -2420,7 +1732,7 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
                         denominator += exp2f(sink - logmax + LOG2_P_SCALE);
                     }
                     sRunSum[tid] = denominator > 0.f && denominator == denominator ? p.kv_scale / denominator : 0.f;
-                    p.lse[int64_t(q_token) * h_q + head_group * BM + tid] = sum > 0.f
+                    p.lse[int64_t(q_token) * p.h_q + head_group * BM + tid] = sum > 0.f
                         ? (logmax + log2f(sum / P_SCALE)) * float(M_LN2) : INFINITY;
                 }
             }
@@ -2430,44 +1742,49 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
         // Fragment storage follows the logical PV operand shape. Actual loads
         // transpose four-byte pieces from the swizzled KV stage into that shape.
         if constexpr (Channelwise && FlatCache && !Norm) {
-            if constexpr (WideVerify)
-                accumulate_pv_sixteen_warps<WiderCube, PLayout == ProbabilityLayout::Matrix>(pK + (t % Stages) * KTILE, pP, mpv, acc_o);
-            else if constexpr (RefillDuringPV) {
-                auto retire = [&] {
-                    if (has_next) {
-                        cute::cp_async_wait<0>();
-                        __syncthreads();
-                        if (t + 2 < active_tiles) {
-                            issue_K(t + 2);
-                            cute::cp_async_fence();
-                        }
-                    }
-                };
-                accumulate_pv_64_heads<CompactVerify, WiderCube, PLayout, BalanceKV, DeepVLookahead, SequentialPV, ColumnVLead>(
-                    pK + (t % Stages) * KTILE, pP, rP, mpv, acc_o, retire, ShiftPVWarps ? pv_warp : -1);
-            } else if constexpr (Scheduled) {
-                accumulate_pv_64_heads<CompactVerify || ColumnVLead != 0, WiderCube, PLayout, BalanceKV,
-                                       false, false, ColumnVLead>(pK + (t % Stages) * KTILE, pP, rP, mpv, acc_o);
-            } else
+            if constexpr (StreamingPrefill)
+                accumulate_pv_64_compact(pK + (t % Stages) * KTILE, pP, acc_o);
+            else if constexpr (Scheduled || (Prefill && !K32Prefill))
+                accumulate_pv_64_heads(pK + (t % Stages) * KTILE, pP, rP, mpv, acc_o);
+            else
                 accumulate_pv_direct<BM, ThreeStage>(pK + (t % Stages) * KTILE, pP, rP, mpv, acc_o);
         } else {
             flashmla_fp8_std::accumulate_pv<Traits, BM, BN>(
                 tpv, rP, mpv, acc_o, pK + (t % Stages) * KTILE, ptsm0, voff);
         }
 
-        if constexpr (!ThreeStage) flashmla_fp8_std::wait_next_kv(t, active_tiles);
-    };
-    if constexpr (Guarded) {
-        if constexpr (PeelFirst) {
-            if (active_tiles > 1) visit_tile(0, Int<Initial>{});
+        if constexpr (StreamingPrefill) {
+            __syncthreads();
+        } else if constexpr (!ThreeStage) {
+            flashmla_fp8_std::wait_next_kv(t, active_tiles);
         }
-        for (int t = PeelFirst ? 1 : 0; t + 1 < active_tiles; ++t) visit_tile(t, Int<Interior>{});
+    };
+    // Only the final tile drains all KV copies and publishes the denominator.
+    if constexpr (Guarded || (Scheduled && !Prepared)) {
+        for (int t = 0; t + 1 < active_tiles; ++t) visit_tile(t, Int<Interior>{});
         visit_tile(active_tiles - 1, Int<Final>{});
     } else {
         for (int t = 0; t < active_tiles; ++t) visit_tile(t, Int<Dynamic>{});
     }
-    // Publish the final running sum before any PV warp consumes it.
+    if constexpr (Prefill && Guarded) {
+        if (tid < QK_THREADS) {
+            CUTE_UNROLL
+            for (int row = 0; row < 2; ++row) {
+                stat_max[row] = fmaxf(stat_max[row], __shfl_xor_sync(0xffffffff, stat_max[row], 1));
+                stat_max[row] = fmaxf(stat_max[row], __shfl_xor_sync(0xffffffff, stat_max[row], 2));
+            }
+            if ((lane & 3) == 0) {
+                sPmax[wn * BM + r0] = stat_max[0];
+                sPmax[wn * BM + r1] = stat_max[1];
+            }
+        }
+    }
+    // Publish the final running sum and unrounded maximum before the epilogue.
     __syncthreads();
+    if constexpr (Prefill && Guarded) {
+        if (tid < BM)
+            true_max = fmaxf(sPmax[tid], sPmax[BM + tid]) * qk_scale_log2 * float(M_LN2);
+    }
     float rs[BM / 8];
     if constexpr (Channelwise && FlatCache && !Norm) {
         CUTE_UNROLL
@@ -2487,16 +1804,46 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
 
         if (tid < BM) {
             const float sum = sRunSum[tid];
-            p.lse[int64_t(q_token) * h_q + head_group * BM + tid] = sum > 0.f
+            p.lse[int64_t(q_token) * p.h_q + head_group * BM + tid] = sum > 0.f
                 ? (sRunMax[tid] + log2f(sum / P_SCALE)) * float(M_LN2) : INFINITY;
         }
     }
+    if constexpr (Prefill) {
+        if (tid < BM)
+            p.max_logits[int64_t(q_token) * h_q + head_group * BM + tid] = true_max;
+    }
     // The epilogue reuses shared memory once all row factors are in registers.
     __syncthreads();
-    if constexpr (Channelwise && FlatCache && !Norm) {
+    if constexpr (HalfPV) {
+        // Publish overflow for a separate FP32 recovery kernel on this stream.
+        auto* failed = reinterpret_cast<unsigned*>(smem);
+        if (tid == 0) *failed = 0;
+        __syncthreads();
+        unsigned nonfinite = 0;
+        CUTE_UNROLL
+        for (int e = 0; e < size(acc_o); ++e) {
+            const uint32_t word = acc_o(e);
+            // Neither magnitude can carry out of its 16-bit half. Adding
+            // 0x0400 sets the sign position exactly for FP16 inf/NaN codes.
+            nonfinite |= (word & 0x7fff7fffu) + 0x04000400u;
+        }
+        const unsigned vote = __ballot_sync(0xffffffffu, nonfinite & 0x80008000u);
+        if (lane == 0 && vote) atomicOr(failed, 1u);
+        __syncthreads();
+        // Snapshot every warp's decision before the packed epilogue reuses word0.
+        const bool failed_row = UNIF(*failed) != 0;
+        __syncthreads();
+        if (failed_row) {
+            if (tid < 8) p.out_sf[int64_t(q_token) * p.n_wv_group + tid] = 0x7f800000u;
+            return;
+        }
+        // Stage packed FP16 fragments in64KiB; normalization/RoPE and final
+        // FP8 quantization read the original FP32 row scales separately.
+        store_prepared_channelwise_output<true>(p, q_token, head_group, acc_o, rs,
+                                                smem, wp, lane, sRunSum);
+    } else if constexpr (Channelwise && FlatCache && !Norm) {
         if constexpr (Prepared || Scheduled)
-            store_prepared_channelwise_output<HalfPV, WideVerify, FoldWoaScale>(
-                p, q_token, head_group, acc_o, rs, smem, pv_warp, lane, sRunSum);
+            store_prepared_channelwise_output(p, q_token, head_group, acc_o, rs, smem, wp, lane);
         else
             store_channelwise_fragment(p, q_token, head_group, acc_o, rs, smem, wp, lane);
     } else {
@@ -2517,76 +1864,47 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
     }
 }
 
-template<bool Norm, bool FlatCache, bool Channelwise = false, bool ThreeStage = false, bool Prepared = false, bool RotatedQuery = false, bool Scheduled = false, int GuardMargin = -1, bool PrepareHere = false, bool HalfPV = false, bool CompactVerify = false, bool WideVerify = false, bool LaneSum = false, bool WideFusedKeys = false, ProbabilityLayout PLayout = ProbabilityLayout::Interleaved, bool BalanceKV = false, bool BoostInitialGauge = false, bool FoldWoaScale = false, bool PeelFirst = false, bool LargeWideKV = false, bool DeepVLookahead = false, WideStageRotation StageRotation = WideStageRotation::None, int GaugeLead = 0, bool UseNativePrologue = true, bool SequentialPV = false, int ColumnVLead = 0, bool BulkQueryCopy = false, bool BulkSnapshot = false, PVWarpRotation RotatePV = PVWarpRotation::None, bool InterleaveKV = false, bool WholeGatherRow = false, int InitialKeyLead = 2, bool PrefetchResidentQuery = false, SparsePrefetch Prefetch = SparsePrefetch::None, bool AtomicClipVote = false>
-__global__ __launch_bounds__(WideVerify ? 512 : Threads, WideVerify ? 1 : CompactVerify ? 3 : 2)
-void mega_fp8_decode_kernel(Params p, int n_tiles, int* rows) {
-
-    extern __shared__ char smem[];
-    if constexpr (WideVerify && !PrepareHere) {
-        // The snapshot contains ten full K64 tiles, two from SWA.
-        constexpr int Pitch = 672;
-        const int* snapshot = BulkQueryCopy ? rows : p.indices;
-        const auto* row = snapshot + int64_t(blockIdx.x) * Pitch;
-        const unsigned descriptor = UNIF(static_cast<unsigned>(__ldg(row + Pitch - 1)));
-        constexpr unsigned CountsAndValidity = 0x83ffffffu;
-        constexpr unsigned Complete = 0x83ff0802u;
-        if ((descriptor & CountsAndValidity) == Complete) {
-            mega_fp8_decode_body<Norm, FlatCache, Channelwise, ThreeStage, Prepared, RotatedQuery,
-                                 Scheduled, GuardMargin, PrepareHere, HalfPV, CompactVerify, WideVerify, LaneSum, WideFusedKeys, PLayout, BalanceKV, BoostInitialGauge, FoldWoaScale, PeelFirst, LargeWideKV, true, DeepVLookahead, StageRotation, GaugeLead, UseNativePrologue, SequentialPV, ColumnVLead, BulkQueryCopy, BulkSnapshot, RotatePV, InterleaveKV, WholeGatherRow, InitialKeyLead, PrefetchResidentQuery, Prefetch, AtomicClipVote>(
-                p, n_tiles, rows, smem, -1);
-            return;
-        }
-    }
-    mega_fp8_decode_body<Norm, FlatCache, Channelwise, ThreeStage, Prepared, RotatedQuery,
-                         Scheduled, GuardMargin, PrepareHere, HalfPV, CompactVerify, WideVerify, LaneSum, WideFusedKeys, PLayout, BalanceKV, BoostInitialGauge, FoldWoaScale, PeelFirst, LargeWideKV, false, DeepVLookahead, StageRotation, GaugeLead, UseNativePrologue, SequentialPV, ColumnVLead, BulkQueryCopy, BulkSnapshot, RotatePV, InterleaveKV, WholeGatherRow, InitialKeyLead, PrefetchResidentQuery, Prefetch, AtomicClipVote>(
-        p, n_tiles, rows, smem, -1);
+template<bool Norm, bool FlatCache, bool Channelwise = false, bool ThreeStage = false,
+         bool Prepared = false, bool RotatedQuery = false, bool Scheduled = false, int GuardMargin = -1>
+__global__ __launch_bounds__(Threads, 2)
+void mega_fp8_decode_kernel(Params p, int n_tiles) {
+    mega_fp8_attention_body<Norm, FlatCache, Channelwise, ThreeStage, Prepared,
+                           RotatedQuery, Scheduled, GuardMargin>(p, n_tiles);
 }
 
-
-template<bool WindowOnly = false, int ScanRows = 4, bool WideRecovery = false>
+template<bool Norm, bool FlatCache, bool Channelwise, int GuardMargin = -1, bool HalfPV = false, bool K32Prefill = false>
 __global__ __launch_bounds__(Threads, 2)
-void retry_half_pv_rows(Params p, int n_tiles) {
+void mega_fp8_prefill_kernel(Params p, int n_tiles) {
+    mega_fp8_attention_body<Norm, FlatCache, Channelwise, false, false, false, false, GuardMargin, true, HalfPV, false, K32Prefill>(p, n_tiles);
+}
+
+__global__ __launch_bounds__(Threads, 3)
+void mega_fp8_stream_prefill_kernel(Params p, int n_tiles) {
+    mega_fp8_attention_body<false, true, true, false, false, false, false,
+                           4, true, true, true>(p, n_tiles);
+}
+
+__global__ __launch_bounds__(Threads, 2)
+void retry_prefill_half_rows(Params p, int n_tiles) {
     extern __shared__ char smem[];
-    static_assert(ScanRows == 4 || ScanRows == 8 || ScanRows == 16);
-    constexpr int VoteWarps = ScanRows / 4;
-    auto* vote = reinterpret_cast<uint32_t*>(smem);
+    auto* vote = reinterpret_cast<unsigned*>(smem);
     const int first = blockIdx.x, stride = gridDim.x;
-    if (threadIdx.x < ScanRows * 8) {
+    if (threadIdx.x < 32) {
         const int token = first + (threadIdx.x / 8) * stride;
-        const auto* scale = p.out_sf + int64_t(token) * p.n_wv_group + (threadIdx.x & 7);
-        unsigned bad = __ballot_sync(0xffffffffu, __ldg(scale) >= 0x7f800000u);
-        if constexpr (ScanRows == 4) {
-            if (threadIdx.x == 0) *vote = bad;
-        } else {
-            if ((threadIdx.x & 31) == 0) {
-                // Convert each byte of the warp ballot to one bit per token.
-                bad |= bad >> 4;
-                bad |= bad >> 2;
-                bad |= bad >> 1;
-                vote[threadIdx.x / 32] = (bad & 1u) | ((bad >> 7) & 2u)
-                    | ((bad >> 14) & 4u) | ((bad >> 21) & 8u);
-            }
-        }
+        const bool bad = token < p.s_q &&
+            __ldg(p.out_sf + int64_t(token) * p.n_wv_group + (threadIdx.x & 7)) >= 0x7f800000u;
+        const unsigned bits = __ballot_sync(0xffffffffu, bad);
+        if (threadIdx.x == 0) *vote = bits;
     }
     __syncthreads();
-    unsigned bits = UNIF(vote[0]);
-    if constexpr (ScanRows > 4) {
-        CUTE_UNROLL
-        for (int w = 1; w < VoteWarps; ++w) bits |= UNIF(vote[w]) << (4 * w);
-    }
+    unsigned bits = UNIF(*vote);
     if (bits == 0) return;
     __syncthreads();
     do {
-        const int row = (__ffs(static_cast<int>(bits)) - 1) / (ScanRows == 4 ? 8 : 1);
+        const int row = (__ffs(static_cast<int>(bits)) - 1) / 8;
         const int token = first + row * stride;
-        if constexpr (WindowOnly) {
-            verify_swa128_body<false>(p, smem, token);
-        } else {
-            mega_fp8_decode_body<false, true, true, true, true, true, true, 4,
-                                 false, false, false, false, false, WideRecovery>(
-                p, n_tiles, nullptr, smem, token);
-        }
-        bits &= ~(ScanRows == 4 ? 0xffu << (8 * row) : 1u << row);
+        mega_fp8_attention_body<false, true, true, false, false, false, false, 4, true, false>(p, n_tiles, token);
+        bits &= ~(0xffu << (8 * row));
         if (bits) __syncthreads();
     } while (bits);
 }
@@ -2898,6 +2216,23 @@ void mega_fp8_compact_std_kernel(Params p, int n_tiles) {
 
 } // namespace
 
+int guarded_probability_margin() {
+    static const int margin = [] {
+        const char* setting = std::getenv("FLASHMLA_NATIVE_FP8_GUARDED_SOFTMAX");
+        if (!setting || std::strcmp(setting, "strict") == 0) return 0;
+        return std::strcmp(setting, "1") == 0 ? 4 : -1;
+    }();
+    return margin;
+}
+
+static bool use_strict_bf16_query_guard() {
+    static const bool enabled = [] {
+        const char* value = std::getenv("FLASHMLA_NATIVE_FP8_BF16_Q_GUARD");
+        return value && std::strcmp(value, "1") == 0;
+    }();
+    return enabled && guarded_probability_margin() == 0;
+}
+
 template<bool Channelwise>
 void launch_native_fp8(const Params& p) {
     const int width = ((p.topk + 63) / 64 + (p.extra_topk + 63) / 64) * 64;
@@ -2924,10 +2259,14 @@ void launch_native_fp8(const Params& p) {
             const bool scheduled = p.extra_topk == 512 && (sparse_verify || (p.topk == 256 && p.s_q == 1024));
             auto kernel = scheduled ? mega_fp8_decode_kernel<false, true, true, true, false, false, true>
                                     : mega_fp8_decode_kernel<false, true, true, true>;
+            if (scheduled && p.s_q == 1024 && p.topk == 128 && p.sm_scale > 0.f &&
+                use_strict_bf16_query_guard()) {
+                kernel = mega_fp8_decode_kernel<false, true, true, true, false, false, true, 0>;
+            }
             // The scheduled epilogue transposes the completed FP32 output in the retired KV arena.
             const int shared = scheduled ? 64 * 512 * sizeof(float) : ThreeStageShared;
             C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared));
-            kernel<<<p.s_q, Threads, shared, p.stream>>>(p, width / 64, nullptr);
+            kernel<<<p.s_q, Threads, shared, p.stream>>>(p, width / 64);
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
@@ -2936,23 +2275,8 @@ void launch_native_fp8(const Params& p) {
         ? (flat ? mega_fp8_decode_kernel<true, true, Channelwise> : mega_fp8_decode_kernel<true, false, Channelwise>)
         : (flat ? mega_fp8_decode_kernel<false, true, Channelwise> : mega_fp8_decode_kernel<false, false, Channelwise>);
     C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared));
-    kernel<<<int64_t(p.s_q) * (p.h_q / 64), Threads, Shared, p.stream>>>(p, width / 64, nullptr);
+    kernel<<<int64_t(p.s_q) * (p.h_q / 64), Threads, Shared, p.stream>>>(p, width / 64);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
-}
-
-int guarded_probability_margin() {
-    static const int margin = [] {
-        const char* setting = std::getenv("FLASHMLA_NATIVE_FP8_GUARDED_SOFTMAX");
-        if (!setting || std::strcmp(setting, "1") == 0) return 4;
-        return std::strcmp(setting, "strict") == 0 ? 0 : -1;
-    }();
-    return margin;
-}
-
-static bool half_pv_enabled(bool window_only) {
-    const char* setting = std::getenv("FLASHMLA_NATIVE_FP8_HALF_PV");
-    return !setting || std::strcmp(setting, "all") == 0
-        || (!window_only && std::strcmp(setting, "1") == 0);
 }
 
 static bool is_large_sparse_verify(const Params& p, bool rotated_query) {
@@ -2969,37 +2293,8 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
         && width <= ThreeStageMaxIndices && p.stride_kv_s_kv == int64_t(p.page_block_size) * 512
         && (!p.extra_kv || p.stride_extra_kv_block == int64_t(p.extra_page_block_size) * 512),
         "Prepared rows and rotated queries require H64 flat, unit-Q-scale native FP8 verify attention");
-    // Keep the pipelined verified-Q schedule for power-of-two graph sizes.
-    const bool power_of_two_rows = (p.s_q & (p.s_q - 1)) == 0;
-    const bool use_scheduled = rows && rotated_query && p.topk == 128 && p.extra_topk == 512
-        && width == 640 && pitch == 672
-        && p.s_q >= 32 && p.s_q <= 2048 && power_of_two_rows;
+    const bool use_scheduled = rows && is_large_sparse_verify(p, rotated_query);
     const int margin = use_scheduled ? guarded_probability_margin() : -1;
-    const bool aligned_query = (reinterpret_cast<uintptr_t>(p.q) & 127) == 0 && (p.stride_q_s_q & 127) == 0;
-    const bool aligned_snapshot = (reinterpret_cast<uintptr_t>(rows) & 127) == 0;
-    // Fold the snapshot launch into the first attention CTA at 32 or 64 Q rows.
-    // Later layers consume the snapshot through the normal prepared path.
-    if (margin >= 0 && refresh && p.s_q <= 64) {
-        const bool wide = margin == 4 && p.s_q == 32;
-        auto fused = wide
-            ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, true, false, false, true, true, false, ProbabilityLayout::Matrix>
-            : margin == 0 ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 0, true>
-                          : mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, true>;
-        if (p.s_q == 64) {
-            // Use the same KV layout as subsequent BS16 layers. Keep the
-            // strict reduction order; the opt-in path already uses lane sums.
-            fused = margin == 0
-                ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 0, true, false, false, false, false, true>
-                : mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4,
-                                         true, false, false, false, true, false,
-                                         ProbabilityLayout::Interleaved, false, true>;
-        }
-        const int shared = wide ? WideVerifyShared : Shared;
-        C10_CUDA_CHECK(hggcFuncSetAttribute(fused, hggcFuncAttributeMaxDynamicSharedMemorySize, shared));
-        fused<<<p.s_q, wide ? 512 : Threads, shared, p.stream>>>(p, width / (wide ? 128 : 64), rows);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-        return;
-    }
     if (refresh) {
         auto prepare = margin >= 0 ? prepare_sparse_rows<true> : prepare_sparse_rows<false>;
         prepare<<<p.s_q, Threads, 0, p.stream>>>(p, width, pitch, rows);
@@ -3010,133 +2305,12 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
         prepared.indices = rows;
         prepared.stride_indices_s_q = pitch;
     }
-
-    // At BS8 the 32 prepared rows fit in one wave, so wider key tiles
-    // amortize softmax synchronization without displacing another CTA.
-    if (margin == 4 && p.s_q == 32) {
-        auto wide = aligned_snapshot
-            ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, false, false,
-                true, true, false, ProbabilityLayout::Matrix, false, false, false, false, false, false,
-                WideStageRotation::None, 0, true, false, 0, false, true>
-            : mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, false, false,
-                true, true, false, ProbabilityLayout::Matrix>;
-        if (aligned_query && aligned_snapshot) {
-            // The 512-thread verify CTA has room for the first eight Q
-            // fragments. Transfer them with the snapshot and retain the
-            // remaining Q fragments in registers during the copy.
-            wide = mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4,
-                    false, false, false, true, true, false, ProbabilityLayout::Matrix,
-                    false, false, false, false, false, false, WideStageRotation::None,
-                    0, true, false, 0, true, true>;
-        }
-        C10_CUDA_CHECK(hggcFuncSetAttribute(wide, hggcFuncAttributeMaxDynamicSharedMemorySize, WideVerifyShared));
-        wide<<<p.s_q, 512, WideVerifyShared, p.stream>>>(prepared, width / 128, rows);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-        return;
-    }
-    // Lane-local sums save shuffle and TSM work at medium graph batches.
-    const bool lane_sum = p.s_q >= 64 && p.s_q <= 512;
-    const bool wide_half_pv = p.s_q == 256;
-    if (margin == 4 && (wide_half_pv || p.s_q >= 512) && p.per_token_scale
-        && p.n_wv_group == 8 && half_pv_enabled(false)) {
-        // At 256 rows the wider KV swizzle improves the compact packed PV path.
-        auto main = wide_half_pv
-            ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                                     false, true, true, ProbabilityLayout::Split, false, false, true>
-            : p.s_q == 512
-                ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                                         false, true, false, ProbabilityLayout::Split, true, false, true>
-                : mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                                         false, true, false, ProbabilityLayout::Split, true, false, false, true>;
-        if (p.s_q >= 1024 && (reinterpret_cast<uintptr_t>(p.kv) & 127) == 0) {
-            main = p.s_q == 1024
-                ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                    false, true, true, ProbabilityLayout::Split, false, true, false, true, true, true,
-                    WideStageRotation::LaunchGroup, 2, true, true, 0, false, false,
-                    PVWarpRotation::XorCTA, false, true, 3>
-                : mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                    false, true, true, ProbabilityLayout::Split, false, true, false, true, true, false,
-                    WideStageRotation::AlternatingCTA, 5>;
-            if (p.s_q == 1024 && aligned_query)
-                main = mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                    false, true, true, ProbabilityLayout::Split, false, true, false, true, true, true,
-                    WideStageRotation::LaunchGroup, 2, true, true, 0, false, false,
-                    PVWarpRotation::XorCTA, false, true, 3, false, SparsePrefetch::DuringSwa, true>;
-            if (p.s_q == 2048 && aligned_snapshot)
-                main = mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                    false, true, true, ProbabilityLayout::Split, false, true, false, true, true, false,
-                    WideStageRotation::AlternatingCTA, 5, true, false, 0, false, true,
-                    PVWarpRotation::LaunchGroup>;
-            if (aligned_query && aligned_snapshot && p.s_q == 2048)
-                main = mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                    false, true, true, ProbabilityLayout::Split, false, true, false, true, true, false,
-                    WideStageRotation::AlternatingCTA, 3, true, false, 0, false, false,
-                    PVWarpRotation::LaunchGroup, false, false, 2, true, SparsePrefetch::BeforeSwa>;
-        } else if (p.s_q == 512 && (reinterpret_cast<uintptr_t>(p.kv) & 127) == 0) {
-            // Use the wider KV stage while keeping the original SWA key order.
-            main = mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                false, true, true, ProbabilityLayout::Split, false, true, true, true, true, true,
-                WideStageRotation::AlternatingCTA, 2, false, false, 0, false, false,
-                PVWarpRotation::LaunchGroup, false, true>;
-            if (aligned_query)
-                main = mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                    false, true, true, ProbabilityLayout::Split, false, true, true, true, true, true,
-                    WideStageRotation::AlternatingCTA, 2, false, false, 6, false, false,
-                    PVWarpRotation::LaunchGroup, false, true, 2, true>;
-        }
-        constexpr int main_shared = CompactVerifyShared;
-        C10_CUDA_CHECK(hggcFuncSetAttribute(main, hggcFuncAttributeMaxDynamicSharedMemorySize, main_shared));
-        main<<<p.s_q, Threads, main_shared, p.stream>>>(prepared, width / 64, nullptr);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-        // Scan more rows per CTA as the verify grid grows. Keep enough
-        // CTAs to distribute FP32 recovery if many rows overflow.
-        auto retry = retry_half_pv_rows<false>;
-        int rows_per_block = 4;
-        if (p.s_q >= 1024) {
-            // The wider KV swizzle improves the FP32 replay under load.
-            retry = retry_half_pv_rows<false, 16, true>;
-            rows_per_block = 16;
-        } else if (p.s_q == 512) {
-            retry = retry_half_pv_rows<false, 8>;
-            rows_per_block = 8;
-        }
-        C10_CUDA_CHECK(hggcFuncSetAttribute(retry, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared));
-        retry<<<p.s_q / rows_per_block, Threads, Shared, p.stream>>>(prepared, width / 64);
-        C10_CUDA_KERNEL_LAUNCH_CHECK();
-        return;
-    }
     // Prepared output stores an FP32 tile in the retired KV stages.
     const int shared = rows ? Shared : ThreeStageShared;
     const bool window_verify = p.s_q == 32 || p.s_q == 64 || p.s_q == 128 || p.s_q >= 256;
     if (!rows && rotated_query && window_verify && p.topk == 128 && !p.extra_kv && !p.extra_topk) {
-        if ((p.s_q == 64 || p.s_q == 128) && guarded_probability_margin() == 4 && half_pv_enabled(true)) {
-            auto window = p.s_q == 64 ? verify_swa128<true, false, false, true, 8>
-                                      : verify_swa128<true, false, false, true>;
-            C10_CUDA_CHECK(hggcFuncSetAttribute(window, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared));
-            window<<<p.s_q, Threads, Shared, p.stream>>>(prepared);
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
-            return;
-        }
-        if (p.s_q >= 256 && p.s_q % 4 == 0 && guarded_probability_margin() == 4
-            && half_pv_enabled(true)) {
-            // Both key tiles, probability tiles and the packed epilogue
-            // fit three such arenas in the M890P's 256 KiB of TSM.
-            constexpr int Arena = 80 * 1024;
-            auto window = p.s_q == 1024 ? verify_swa128<true, false, true, false, 16, true>
-                : p.s_q > 1024 ? verify_swa128<true, false, true> : verify_swa128<true>;
-            C10_CUDA_CHECK(hggcFuncSetAttribute(window, hggcFuncAttributeMaxDynamicSharedMemorySize, Arena));
-            window<<<p.s_q, Threads, Arena, p.stream>>>(prepared);
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
-            C10_CUDA_CHECK(hggcFuncSetAttribute(retry_half_pv_rows<true>, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared));
-            retry_half_pv_rows<true><<<p.s_q / 4, Threads, Shared, p.stream>>>(prepared, width / 64);
-            C10_CUDA_KERNEL_LAUNCH_CHECK();
-            return;
-        }
-        const bool split_heads = p.s_q >= 512;
-        auto window = split_heads ? verify_swa128<false, true> : verify_swa128<false>;
-        const int arena = split_heads ? 80 * 1024 : Shared;
-        C10_CUDA_CHECK(hggcFuncSetAttribute(window, hggcFuncAttributeMaxDynamicSharedMemorySize, arena));
-        window<<<p.s_q, Threads, arena, p.stream>>>(prepared);
+        C10_CUDA_CHECK(hggcFuncSetAttribute(verify_swa128, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared));
+        verify_swa128<<<p.s_q, Threads, Shared, p.stream>>>(prepared);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
     }
@@ -3147,28 +2321,7 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
                 kernel = mega_fp8_decode_kernel<false, true, true, true, true, true, true, 0>;
                 break;
             case 4:
-                if (p.s_q == 64) {
-                    kernel = aligned_query
-                        ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4,
-                            false, false, false, false, true, false, ProbabilityLayout::Matrix,
-                            false, true, false, false, false, false, WideStageRotation::None, 2, true, false, 1, true>
-                        : mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4,
-                            false, false, false, false, true, false, ProbabilityLayout::Matrix,
-                            false, true, false, false, false, false, WideStageRotation::None, 2, true, false, 1>;
-                    break;
-                }
-                if (lane_sum && p.s_q <= 256) {
-                    kernel = p.s_q == 128
-                        ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, false, false,
-                            false, true, false, ProbabilityLayout::Matrix, false, false, false, false, false, false,
-                            WideStageRotation::None, 5, true, false, 0, false, false, PVWarpRotation::None, true>
-                        : mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, false, false,
-                            false, true, false, ProbabilityLayout::Matrix>;
-                    break;
-                }
-                kernel = lane_sum
-                    ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, false, false, false, true>
-                    : mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4>;
+                kernel = mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4>;
                 break;
             default:
                 kernel = mega_fp8_decode_kernel<false, true, true, true, true, true, true>;
@@ -3180,7 +2333,7 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
             : mega_fp8_decode_kernel<false, true, true, true, true>;
     }
     C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared));
-    kernel<<<p.s_q, Threads, shared, p.stream>>>(prepared, width / 64, nullptr);
+    kernel<<<p.s_q, Threads, shared, p.stream>>>(prepared, width / 64);
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
@@ -3190,6 +2343,49 @@ void run_fused_norm_rope_attn_rope_cast_decode_fp8(const Params& p) {
 
 void run_fused_norm_rope_attn_rope_cast_decode_fp8_channelwise(const Params& p) {
     launch_native_fp8<true>(p);
+}
+
+template<bool Channelwise>
+void launch_prefill_fp8(const Params& p) {
+    const bool flat = p.stride_kv_s_kv == int64_t(p.page_block_size) * 512;
+    if constexpr (Channelwise) {
+        const bool unit_q = p.q_scale == 1.f && (reinterpret_cast<uintptr_t>(p.q) & 15) == 0
+            && p.stride_q_s_q % 8 == 0;
+        if (p.h_q == 64 && !p.enable_q_norm && flat && unit_q) {
+            if (p.topk == 128 && p.extra_topk == 0) {
+                // The short window retains K32 partials and FP32 PV accumulation.
+                auto kernel = mega_fp8_prefill_kernel<false, true, true, -1, false, true>;
+                C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared));
+                kernel<<<p.s_q, Threads, Shared, p.stream>>>(p, (p.topk + 63) / 64);
+                C10_CUDA_KERNEL_LAUNCH_CHECK();
+                return;
+            }
+            const bool compact = p.topk <= ThreeStageMaxIndices;
+            auto kernel = compact ? mega_fp8_stream_prefill_kernel
+                                  : mega_fp8_prefill_kernel<false, true, true, 4, true>;
+            const int shared = compact ? StreamingPrefillShared : Shared;
+            C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared));
+            kernel<<<p.s_q, Threads, shared, p.stream>>>(p, (p.topk + 63) / 64);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            C10_CUDA_CHECK(hggcFuncSetAttribute(retry_prefill_half_rows, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared));
+            retry_prefill_half_rows<<<(p.s_q + 3) / 4, Threads, Shared, p.stream>>>(p, (p.topk + 63) / 64);
+            C10_CUDA_KERNEL_LAUNCH_CHECK();
+            return;
+        }
+    }
+    auto kernel = p.enable_q_norm
+        ? (flat ? mega_fp8_prefill_kernel<true, true, Channelwise>
+                : mega_fp8_prefill_kernel<true, false, Channelwise>)
+        : (flat ? mega_fp8_prefill_kernel<false, true, Channelwise>
+                : mega_fp8_prefill_kernel<false, false, Channelwise>);
+    C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared));
+    kernel<<<int64_t(p.s_q) * (p.h_q / 64), Threads, Shared, p.stream>>>(p, (p.topk + 63) / 64);
+    C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void run_fused_norm_rope_attn_rope_cast_prefill_fp8(const Params& p) {
+    if (p.per_token_scale) launch_prefill_fp8<true>(p);
+    else launch_prefill_fp8<false>(p);
 }
 
 } // namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn
