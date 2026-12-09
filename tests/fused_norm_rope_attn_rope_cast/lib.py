@@ -43,7 +43,6 @@ class TestParam:
     have_topk_length: bool = False
     k_amplifier_portion: float = 0.0
     k_amplifier_ratio: float = 1.0
-    contiguous_inputs: bool = False
     decode: Optional[ExtraTestParamForDecode] = None
 
 
@@ -170,10 +169,9 @@ def generate_testcase(t: TestParam) -> Testcase:
         amplifier_coeffs = torch.rand((selected_indices.size(0), ), device=kv.device) * (t.k_amplifier_ratio - 1) + 1
         kv[selected_indices] *= amplifier_coeffs.unsqueeze(-1).unsqueeze(-1)
 
-    if not t.contiguous_inputs:
-        q = kk.non_contiguousify(q)
-        kv = kk.non_contiguousify(kv)
-        indices = kk.non_contiguousify(indices)
+    q = kk.non_contiguousify(q)
+    kv = kk.non_contiguousify(kv)
+    indices = kk.non_contiguousify(indices)
 
     return Testcase(
         p=t,
