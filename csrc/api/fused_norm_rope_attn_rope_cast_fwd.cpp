@@ -509,15 +509,16 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(
     p.stride_kv_s_kv = kv.stride(0);
     p.stride_indices_s_q = indices.stride(0);
     if (p.d_qk == 576) {
-        TORCH_CHECK(p.arch == 89 && (p.h_q == 8 || p.h_q == 64) && !p.enable_q_norm
+        TORCH_CHECK(p.arch == 89 && (p.h_q == 8 || p.h_q == 64 || p.h_q == 128) && !p.enable_q_norm
                     && p.per_token_scale && p.output_format == OutputFormat::FP8,
-                    "V3.2 fused Prefill requires SM89, 8 or 64 heads, Q norm disabled, and FP8 channel4096 output");
+                    "V3.2 fused Prefill requires SM89, 8, 64, or 128 heads, Q norm disabled, and FP8 channel4096 output");
         TORCH_CHECK(p.stride_q_s_q % 8 == 0 && reinterpret_cast<uintptr_t>(p.q) % 16 == 0
                     && p.stride_kv_s_kv % 8 == 0 && reinterpret_cast<uintptr_t>(p.kv) % 16 == 0,
                     "V3.2 fused Prefill requires 16-byte-aligned Q and KV rows");
-        const int topk_alignment = p.h_q == 8 ? 64 : 128;
-        TORCH_CHECK(p.topk > 0 && p.topk % topk_alignment == 0,
-                    "V3.2 fused Prefill requires positive topk divisible by ", topk_alignment);
+        if (p.h_q == 8) {
+            TORCH_CHECK(p.topk > 0 && p.topk % 64 == 0,
+                        "V3.2 fused Prefill requires positive topk divisible by 64");
+        }
     }
 
     auto [out, out_sf] = allocate_fused_output(p, q);
@@ -525,7 +526,35 @@ std::vector<at::Tensor> fused_norm_rope_attn_rope_cast_fwd(
     auto lse = torch::empty_like(max_logits);
     p.max_logits = max_logits.data_ptr<float>();
     p.lse = lse.data_ptr<float>();
+    ppu::fmha::FmhaProfParam fmha_prof_params;
+    if (ppu::fmha::ProfilingInterface::Instance().get_op_info()) {
+        hggcStreamCaptureStatus capture_status;
+        hggcStreamIsCapturing(p.stream, &capture_status);
+        std::string topk_len_str;
+        if (p.topk_length) {
+            if (capture_status != hggcStreamCaptureStatusNone) {
+                GraphCaptureModeSuspender protector(hggcStreamCaptureModeRelaxed);
+                hggcStream_t side_stream;
+                if (hggcStreamCreateWithFlags(&side_stream, hggcStreamNonBlocking) == hggcSuccess) {
+                    auto stream_guard = c10::make_scope_exit([&] { hggcStreamDestroy(side_stream); });
+                    topk_len_str = fmha_prof_params.nvtx_param2str<int>(p.topk_length, p.s_q, side_stream);
+                }
+            } else {
+                topk_len_str = fmha_prof_params.nvtx_param2str<int>(p.topk_length, p.s_q, p.stream);
+            }
+        }
+        fmha_prof_params.set_flash_attn_sparse_prefill_params(
+            q.scalar_type() == torch::kBFloat16, p.h_q, 1, p.d_qk, d_v,
+            p.s_q, p.s_kv, p.topk, bool(p.attn_sink), topk_len_str);
+        fmha_prof_params.add_mha_params("fused", true);
+    }
+    ppu::fmha::ProfilingInterface::Instance().instrument(true, fmha_prof_params);
+    auto profiling_guard = c10::make_scope_exit([&] {
+        ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
+    });
     fused::core_attn::dispatch_fused_prefill(p, p.arch == 89 ? logical_sm_count() : 0);
+    ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
+    profiling_guard.release();
     return {out, out_sf, max_logits, lse};
 }
 
@@ -659,6 +688,52 @@ std::vector<at::Tensor> fused_decode_impl(
     auto [out, out_sf] = allocate_fused_output(p, q);
     auto lse = torch::empty({p.s_q, p.h_q}, q.options().dtype(torch::kFloat32));
     p.lse = lse.data_ptr<float>();
+    ppu::fmha::FmhaProfParam fmha_prof_params;
+    if (ppu::fmha::ProfilingInterface::Instance().get_op_info()) {
+        std::string topk_len_str;
+        std::string extra_topk_len_str;
+        const auto read_lengths = [&](hggcStream_t stream) {
+            if (p.topk_length) {
+                topk_len_str = fmha_prof_params.nvtx_param2str<int>(p.topk_length, p.s_q, stream);
+            }
+            if (p.extra_topk_length) {
+                extra_topk_len_str = fmha_prof_params.nvtx_param2str<int>(p.extra_topk_length, p.s_q, stream);
+            }
+        };
+        if (p.topk_length || p.extra_topk_length) {
+            hggcStreamCaptureStatus capture_status;
+            if (hggcStreamIsCapturing(p.stream, &capture_status) == hggcSuccess) {
+                if (capture_status == hggcStreamCaptureStatusNone) {
+                    read_lengths(p.stream);
+                } else if constexpr (!NativeFP8) {
+                    // Native Verify skips capture-time reads: lengths can come from captured nodes.
+                    GraphCaptureModeSuspender protector(hggcStreamCaptureModeRelaxed);
+                    hggcStream_t side_stream;
+                    if (hggcStreamCreateWithFlags(&side_stream, hggcStreamNonBlocking) == hggcSuccess) {
+                        auto stream_guard = c10::make_scope_exit([&] { hggcStreamDestroy(side_stream); });
+                        read_lengths(side_stream);
+                    }
+                }
+            }
+        }
+        if constexpr (NativeFP8) {
+            fmha_prof_params.set_flash_attn_sparse_native_fp8_params(
+                false, q.scalar_type() == torch::kBFloat16, p.h_q, p.d_qk, d_v,
+                p.s_q, p.s_kv, p.topk, bool(p.attn_sink), topk_len_str,
+                p.extra_kv ? p.extra_topk : -1, extra_topk_len_str, 0);
+        } else {
+            fmha_prof_params.set_flash_attn_params(
+                q.scalar_type() == torch::kBFloat16, false, p.s_q, p.h_q, 1,
+                p.d_qk, d_v, 1, "", p.topk, true, bool(p.attn_sink), topk_len_str,
+                p.extra_kv ? p.extra_topk : -1, extra_topk_len_str);
+        }
+        fmha_prof_params.add_mha_params("fused", true);
+    }
+    ppu::fmha::ProfilingInterface::Instance().instrument(true, fmha_prof_params);
+    auto profiling_guard = c10::make_scope_exit([&] {
+        ppu::fmha::ProfilingInterface::Instance().instrument(false, fmha_prof_params);
+    });
+
     if constexpr (NativeFP8) {
         TORCH_CHECK(p.arch == 89, "FP8 Mega MLA requires PPU0015 (M890P)");
         const auto checked_scale = [](double value) {
