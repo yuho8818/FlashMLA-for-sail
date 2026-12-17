@@ -22,6 +22,7 @@ class NativeFP8SparseRows:
     """
     def __init__(self):
         self.tensor: Optional[torch.Tensor] = None
+        self._capture_id = 0
 
 
 def native_fp8_capture_id(q: torch.Tensor) -> int:
@@ -276,7 +277,10 @@ def decode(
         if not native or (q.dim() == 3 and q.size(2) != 512) or num_per_channels != 4096:
             raise ValueError("Sparse row snapshots require V4.1 native FP8 channelwise decode")
         backend_decode = _backend.fused_norm_rope_attn_rope_cast_decode_fp8_rows
-        scale_args += (sparse_rows.tensor,)
+        # The first use must record preparation in this graph, even after
+        # eager warmup or a different capture using the same snapshot.
+        capture_id = native_fp8_capture_id(q)
+        scale_args += (sparse_rows.tensor if sparse_rows._capture_id == capture_id else None,)
     result = backend_decode(
         q, k_cache, indices_in_kvcache, sm_scale, d_v,
         attn_sink, topk_length,
@@ -287,6 +291,7 @@ def decode(
     )
     if sparse_rows is not None:
         sparse_rows.tensor = result[3]
+        sparse_rows._capture_id = capture_id
     return result[0], result[1] if num_per_channels != 0 else None, result[2]
 
 

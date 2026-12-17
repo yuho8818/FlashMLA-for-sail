@@ -385,9 +385,10 @@ def test_fp8_mega_small_grid_boundary(heads, tokens, norm, q_scale, kv_scale):
     check(result, oracle(), heads)
 
 
+@pytest.mark.parametrize("reuse_warmup", [False, True])
 @pytest.mark.parametrize("window,sparse", [(65, 73), (128, 512), (255, 512)])
 @torch.inference_mode()
-def test_native_fp8_sparse_rows_graph(window, sparse):
+def test_native_fp8_sparse_rows_graph(window, sparse, reuse_warmup):
     from flash_mla.fused_norm_rope_attn_rope_cast import NativeFP8SparseRows, native_fp8_capture_id
 
     _, _, args, _ = make_case(tokens=17, window=window, sparse=sparse, norm=False,
@@ -396,14 +397,22 @@ def test_native_fp8_sparse_rows_graph(window, sparse):
                 round_sf=False, use_packed_ue8m0=False, use_fp8_compute=True)
     later = dict(args, q=args["q"].neg(), k_cache=args["k_cache"].view(torch.uint8).flip((0,)).view(args["k_cache"].dtype))
     assert native_fp8_capture_id(args["q"]) == 0
+    rows = NativeFP8SparseRows()
+    if reuse_warmup:
+        decode(**args, sparse_rows=rows)
     graphs, captures = [], []
     for _ in range(2):
         graph = torch.cuda.CUDAGraph()
+        previous = rows.tensor
         with torch.cuda.graph(graph):
             captures.append(native_fp8_capture_id(args["q"]))
-            rows = NativeFP8SparseRows()
+            if not reuse_warmup:
+                rows = NativeFP8SparseRows()
             first = decode(**args, sparse_rows=rows)
+            prepared = rows.tensor
             following = decode(**later, sparse_rows=rows)
+        assert rows.tensor.data_ptr() == prepared.data_ptr()
+        assert previous is None or previous.data_ptr() != prepared.data_ptr()
         graphs.append((graph, first, following))
     assert captures[0] and captures[1] and captures[0] != captures[1]
 
