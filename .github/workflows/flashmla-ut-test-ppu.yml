@@ -336,9 +336,16 @@ jobs:
             echo "START TO INSTALL WHEEL"
             pip install ./dist/*.whl
             echo "START TO TEST CASES"
+            CASELIST=.github/workflows/scripts/casecmd.list
+            if [[ '${{ matrix.runner }}' == 'ZW-M890P' ]]; then
+              # The native V4.1 E4M3 kernels require PPU1.5.
+              CASELIST=$(mktemp)
+              cat .github/workflows/scripts/casecmd.list > "$CASELIST"
+              echo 'pytest ./tests/test_mega_fp8.py -v -o console_output_style=classic' >> "$CASELIST"
+            fi
             set +e
             python .github/workflows/scripts/pr-flashmla-ut.py \
-              --caselist .github/workflows/scripts/casecmd.list
+              --caselist "$CASELIST"
             TEST_EXIT_CODE=$?
             # Record the runtime environment alongside the JUnit report.
             python3 .github/workflows/scripts/generate-env-info.py \

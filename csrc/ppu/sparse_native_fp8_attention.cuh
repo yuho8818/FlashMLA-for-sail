@@ -499,7 +499,8 @@ __device__ __forceinline__ void quantize_probability(const Scores &acc_s, float 
 }
 
 template <class Traits, int BM, int ScoreValues, bool PairedV = false, bool WidePStore = PairedV,
-    bool PrivateDenominator = false, class Scores, class QKSlice, class PMatrix>
+    bool PrivateDenominator = false, bool CenterBeforeScaling = false,
+    class Scores, class QKSlice, class PMatrix>
 __device__ __forceinline__ void quantize_probability(Scores &acc_s, const QKSlice &tqk, PMatrix &sPt,
     float *sPsum, int lane, int wn, int r0, int r1, float mx0, float mx1, float qk_scale_log2,
     float *tile_partial = nullptr) {
@@ -538,7 +539,8 @@ __device__ __forceinline__ void quantize_probability(Scores &acc_s, const QKSlic
             *reinterpret_cast<__hg_fp8x2_storage_t *>(&cP(e)) = packed;
         }
     };
-    quantize_probability<Traits, ScoreValues>(acc_s, sm, mx0, mx1, qk_scale_log2, store_pair);
+    quantize_probability<Traits, ScoreValues, CenterBeforeScaling>(
+        acc_s, sm, mx0, mx1, qk_scale_log2, store_pair);
     if constexpr (PrivateDenominator) {
         tile_partial[0] = sm[0];
         tile_partial[1] = sm[1];

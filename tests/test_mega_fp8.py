@@ -578,6 +578,74 @@ def test_native_fp8_rotated_query_contract():
             decode(**(args | unsupported))
 
 
+@pytest.mark.parametrize("tokens", [1, 17])
+@pytest.mark.parametrize("channels", [32, 4096])
+@torch.inference_mode()
+def test_native_fp8_single_key_large_logit(tokens, channels):
+    # With only one live key the output is exactly V. An inconsistent
+    # rounded maximum can make the unnormalized weight exceed 448.
+    q, projected, args, oracle = make_case(tokens=tokens, window=64, sparse=0,
+                                          norm=False, sink=False, ragged=False,
+                                          q_scale=1., kv_scale=1.)
+    q.zero_()
+    q[..., :431] = 448.
+    projected.copy_(permute_q(q))
+    args["k_cache"][0, 0, 0].copy_(q[0, 0])
+    ids = args["indices_in_kvcache"]
+    ids.fill_(-1)
+    ids[:, 0] = 0
+    args["cos_sin_cache"][:, :32] = 1.
+    args["cos_sin_cache"][:, 32:] = 0.
+    if channels == 4096:
+        args.update(num_per_channels=4096, use_tma_aligned_col_major_sf=False,
+                    round_sf=False, use_packed_ue8m0=False)
+    result = decode(**args, use_fp8_compute=True)
+    check(result, oracle(), 64)
+    torch.testing.assert_close(unpack_output(result, 64), q.float(), rtol=1e-3, atol=0.)
+
+
+@pytest.mark.parametrize("case", ["tail185", "tail186", "tail187", "tail217", "tail218", "tail219", "rounded_peak"])
+@torch.inference_mode()
+def test_native_fp8_guarded_probability(case):
+    # The first SWA key sets the exponent. All other slots remain valid.
+    q, _, args, _ = make_case(tokens=1024, window=128, sparse=512, norm=False,
+                              sink=False, ragged=False, q_scale=1., kv_scale=1.)
+    q.zero_()
+    keys = q.new_zeros(3, 512)
+    if case == "rounded_peak":
+        # The last key triggers a retry with peak == old in the legacy path.
+        # A constant V channel detects clipping even when global L2 is small.
+        q[..., :256], q[..., 256] = 448., 1.
+        keys[0, :256] = keys[2, :256] = 128.
+        keys[0, 256] = -64.
+        keys[:, 257] = 128.
+    else:
+        n = int(case[4:])
+        q[..., :n] = 1.
+        keys[0, 0] = 1.
+        keys[1:, :n] = -1.
+    main, extra = args["k_cache"], args["extra_k_cache"]
+    main.view(-1, 512)[:2].copy_(keys[:2])
+    extra.view(-1, 512)[:2].copy_(keys[1:])
+    ids, extra_ids = args["indices_in_kvcache"], args["extra_indices_in_kvcache"]
+    ids.fill_(1)
+    ids[:, 0] = 0
+    extra_ids.zero_()
+    extra_ids[:, -1] = 1
+    angles = args["cos_sin_cache"]
+    angles[:, :32], angles[:, 32:] = 1., 0.
+    args.update(q=permute_q(q).view(1024, 32, 64, 16).to(torch.float8_e4m3fn),
+                use_fp8_compute=True, num_per_channels=4096, round_sf=False,
+                use_tma_aligned_col_major_sf=False, use_packed_ue8m0=False)
+    result = decode(**args)
+    expected = reference(q[:1], main, ids[:1], None, extra, extra_ids[:1], None,
+                         args["token_positions"][:1], angles, False, None)
+    check(tuple(x[:1] for x in result), expected, 64)
+    if case == "rounded_peak":
+        value = unpack_output(result, 64)[..., 257]
+        torch.testing.assert_close(value, torch.full_like(value, 128.), rtol=1e-3, atol=0.)
+
+
 @torch.inference_mode()
 def test_native_fp8_late_probability_peak():
     from flash_mla.fused_norm_rope_attn_rope_cast import NativeFP8SparseRows

@@ -16,6 +16,7 @@ constexpr int Shared = 64 * 512 * sizeof(float);
 constexpr int CompactVerifyShared = 85 * 1024;
 constexpr int WideVerifyShared = 168 * 1024;
 
+enum class GuardMode { Disabled, Strict, Optimized };
 enum class ProbabilityLayout { Interleaved, Matrix, Split };
 enum class WideStageRotation { None, AlternatingCTA, LaunchGroup };
 enum class PVWarpRotation { None, LaunchGroup, XorCTA };
@@ -436,17 +437,16 @@ __device__ __forceinline__ void store_channelwise_output(
 
 // The QK N warps own complementary 16-column halves of a PV K32 atom.
 // Pack the two half-fragments directly into the reader's lane order.
-template<class Traits, int BM, int ScoreValues, bool CheckSaturation = false, bool LaneSum = false, ProbabilityLayout PLayout = ProbabilityLayout::Interleaved, class Scores>
-__device__ __forceinline__ unsigned publish_pv_fragments(
+template<class Traits, int BM, int ScoreValues, bool LaneSum = false, ProbabilityLayout PLayout = ProbabilityLayout::Interleaved, class Scores>
+__device__ __forceinline__ void publish_pv_fragments(
     Scores& scores, E4M3* shared_p, float* sums, int lane, int wm, int wn,
     int r0, int r1, float mx0, float mx1, float scale_log2, float2* lane_sum = nullptr) {
     static_assert((ScoreValues == 16 && Traits::QKWarpN == 2) ||
                   ((ScoreValues == 8 || ScoreValues == 16) && Traits::QKWarpN == 4));
-    unsigned clipped = 0;
     float partial[2] = {};
     uint16_t pairs[ScoreValues / 2];
     auto save_pair = [&](int e, uint16_t word) { pairs[e / 2] = word; };
-    flashmla_fp8_std::quantize_probability<Traits, ScoreValues>(
+    flashmla_fp8_std::quantize_probability<Traits, ScoreValues, true>(
         scores, partial, mx0, mx1, scale_log2, save_pair);
     CUTE_UNROLL
     for (int k = 0; k < ScoreValues / 8; ++k) {
@@ -471,11 +471,6 @@ __device__ __forceinline__ unsigned publish_pv_fragments(
             const int offset = ((wm * Panels + pair) * 32 + lane) * 16 + (wn & 1) * 8;
             *reinterpret_cast<uint2*>(shared_p + offset) = fragment;
         }
-        if constexpr (CheckSaturation) {
-            // Positive E4M3 bytes cannot carry into their neighbor when adding two.
-            // Codes 0x7e and 0x7f flag possible saturation or a NaN.
-            clipped |= (fragment.x + 0x02020202u) | (fragment.y + 0x02020202u);
-        }
     }
     if constexpr (LaneSum) {
         *lane_sum = make_float2(partial[0], partial[1]);
@@ -490,12 +485,8 @@ __device__ __forceinline__ unsigned publish_pv_fragments(
             sums[wn * BM + r1] = partial[1];
         }
     }
-    return clipped & 0x80808080u;
 }
 
-// On a potentially clipped tile all heads recompute their probabilities at the
-// updated exponent. The four-bit exponent margin reduces repeat repairs and
-// changes rounding for probabilities that enter the E4M3 subnormal range.
 __device__ __forceinline__ float2 unpack_verify_half(uint32_t word) {
     return __half22float2(*reinterpret_cast<const __half2*>(&word));
 }
@@ -549,13 +540,13 @@ __device__ __forceinline__ void rescale_half_fragments(
     }
 }
 
-template<class Traits, int BM, int ScoreValues, int Margin, bool LaneSum, bool Final,
-         ProbabilityLayout PLayout, bool SelectivePV, bool BoostInitialGauge, bool FirstTile = false, bool SkipUnit = false,
-         bool BufferedGauge = false, bool TsmPublication = false, bool AtomicClipVote = false, class Scores, class Output>
+template<class Traits, int BM, int ScoreValues, bool LaneSum, bool Final,
+         ProbabilityLayout PLayout, bool SelectivePV, bool FirstTile = false, bool SkipUnit = false,
+         bool BufferedGauge = false, bool TsmPublication = false, class Scores, class Output>
 __device__ __forceinline__ void guarded_probability_tile(
         Scores& scores, Output& output, E4M3* probabilities, float* partial_max,
         float* partial_sum, float* running_max, float& running_sum, float2& denominator, float* factors,
-        int* rescale, int tile, int wm, int wn, int lane, int r0, int r1, float scale, float2 prefetched_gauge, unsigned* tile_clip = nullptr) {
+        int* rescale, int wm, int wn, int lane, int r0, int r1, float scale, float2 prefetched_gauge) {
     const int tid = threadIdx.x;
     const int warp = tid / 32;
     auto publish_shared = [] {
@@ -585,107 +576,73 @@ __device__ __forceinline__ void guarded_probability_tile(
             partial_sum[wn * BM + r1] = sum.y;
         }
     };
-    // The wide verify CTA already loads the gauge for each head it owns.
-    // Recompute the corrected gauge locally so one barrier can publish both
-    // the FP8 probabilities and the factors used to rescale PV.
-    constexpr bool MergePublish = Traits::Threads == 512 && LaneSum;
-    const bool first = FirstTile || tile == 0;
-    bool refresh = first;
+    // Reduce before packing so a new maximum never requires a second
+    // softmax pass. On the last tile the rotating KV layout reuses the
+    // maximum scratch for sums, so finish reading maxima before writing.
+    constexpr bool MergePublish = LaneSum && (!Final || Traits::Threads == 512);
     float2 old_gauge = make_float2(NEG_INF, NEG_INF);
-    // Prepared rows keep their validity bitmap with the indices, leaving
-    // the scratch after the rescale flag available for one byte per warp.
-    auto* votes = reinterpret_cast<unsigned*>(rescale + 1);
-    if (!refresh) {
+    if constexpr (MergePublish && !FirstTile)
         old_gauge = BufferedGauge ? prefetched_gauge : make_float2(running_max[r0], running_max[r1]);
-        const unsigned clipped = publish_pv_fragments<Traits, BM, ScoreValues, true, LaneSum, PLayout>(
-            scores, probabilities, partial_sum, lane, wm, wn, r0, r1,
-            old_gauge.x, old_gauge.y, scale, &local);
-        if constexpr (LaneSum) {
-            local.x += denominator.x;
-            local.y += denominator.y;
-            if constexpr (Final) publish_denominator(local);
-        }
-        const unsigned bad = __ballot_sync(0xffffffffu, clipped != 0);
-        if constexpr (AtomicClipVote) {
-            if (lane == 0 && bad != 0) atomicOr(tile_clip, 1u);
-            publish_shared();
-            refresh = UNIF(*tile_clip) != 0;
+    auto* votes = reinterpret_cast<unsigned*>(rescale + 1);
+    if constexpr (!SelectivePV) {
+        if (tid == 0) *rescale = 0;
+    }
+    flashmla_fp8_std::reduce_score_max<Traits, BM, ScoreValues>(
+        scores, partial_max, lane, wn, r0, r1);
+    publish_shared();
+    auto next_gauge = [&](int row, float old) {
+        float maximum = fmaxf(partial_max[row], partial_max[BM + row]);
+        if constexpr (Traits::QKWarpN == 4)
+            maximum = fmaxf(maximum, fmaxf(partial_max[2 * BM + row], partial_max[3 * BM + row]));
+        // Use the same rounded product as probability_weight<true>. Extra
+        // headroom can flush an entire tail to zero in E4M3 while its
+        // contribution is still counted in the FP32 denominator.
+        return fmaxf(old, ceilf(__fmul_rn(maximum, scale)));
+    };
+    auto correction = [](float old, float next) {
+        return old == NEG_INF ? 1.f : exp2f(old - next);
+    };
+    if (tid < BM) {
+        const float old = FirstTile ? NEG_INF : running_max[tid];
+        const float next = next_gauge(tid, old);
+        const float factor = correction(old, next);
+        running_max[tid] = next;
+        owner_factor = factor;
+        factors[tid] = factor;
+        if constexpr (SelectivePV) {
+            const unsigned changed = __ballot_sync(0xffffffffu, factor != 1.f);
+            // One ballot covers four head groups and is shared by all PV warps.
+            if (lane == 0) votes[warp] = changed;
         } else {
-            if (lane == 0) reinterpret_cast<uint8_t*>(votes)[warp] = bad != 0;
-            publish_shared();
-            if constexpr (MergePublish) {
-                // Split the four vote words across lanes and reduce once per warp.
-                constexpr int Words = Traits::Threads / 128;
-                refresh = UNIF(__any_sync(0xffffffffu, votes[lane & (Words - 1)] != 0));
-            } else {
-                unsigned saturated = votes[0] | votes[1];
-                if constexpr (Traits::Threads == 512)
-                    saturated |= votes[2] | votes[3];
-                refresh = UNIF(saturated) != 0;
-            }
+            if (factor != 1.f) *rescale = 1;
         }
     }
-    if (refresh) {
-        if constexpr (!SelectivePV) {
-            if (tid == 0) *rescale = 0;
-        }
-        flashmla_fp8_std::reduce_score_max<Traits, BM, ScoreValues>(
-            scores, partial_max, lane, wn, r0, r1);
-        publish_shared();
-        auto repaired_gauge = [&](int row, float old) {
-            float maximum = fmaxf(partial_max[row], partial_max[BM + row]);
-            if constexpr (Traits::QKWarpN == 4)
-                maximum = fmaxf(maximum, fmaxf(partial_max[2 * BM + row], partial_max[3 * BM + row]));
-            const float peak = maximum * scale;
-            // Add headroom only if the first tile has a low log2 maximum.
-            const int margin = Margin + (BoostInitialGauge && first && peak <= 4.f ? 2 : 0);
-            return peak > old ? ceilf(peak) + float(margin) : old;
-        };
-        auto correction = [](float old, float next) {
-            return old == NEG_INF ? 1.f : exp2f(old - next);
-        };
-        if (tid < BM) {
-            const float old = FirstTile ? NEG_INF : running_max[tid];
-            const float next = repaired_gauge(tid, old);
-            const float factor = correction(old, next);
-            running_max[tid] = next;
-            owner_factor = factor;
-            factors[tid] = factor;
-            if constexpr (SelectivePV) {
-                const unsigned changed = __ballot_sync(0xffffffffu, factor != 1.f);
-                // One ballot covers four head groups and is shared by all PV warps.
-                if (lane == 0) votes[warp] = changed;
-            } else {
-                if (factor != 1.f) *rescale = 1;
-            }
-        }
-        if constexpr (!MergePublish) publish_shared();
-        const float next0 = MergePublish ? repaired_gauge(r0, old_gauge.x) : running_max[r0];
-        const float next1 = MergePublish ? repaired_gauge(r1, old_gauge.y) : running_max[r1];
-        publish_pv_fragments<Traits, BM, ScoreValues, false, LaneSum, PLayout>(
-            scores, probabilities, partial_sum, lane, wm, wn, r0, r1, next0, next1, scale, &local);
-        if constexpr (LaneSum) {
-            const float factor0 = MergePublish ? correction(old_gauge.x, next0) : factors[r0];
-            const float factor1 = MergePublish ? correction(old_gauge.y, next1) : factors[r1];
-            local.x = fmaf(denominator.x, factor0, local.x);
-            local.y = fmaf(denominator.y, factor1, local.y);
-            if constexpr (Final) publish_denominator(local);
-        }
-        if constexpr (MergePublish) publish_shared();
-        if constexpr (!FirstTile) {
-            if constexpr (SelectivePV) {
-                const unsigned changed_low = UNIF(votes[0]), changed_high = UNIF(votes[1]);
-                if (changed_low | changed_high)
-                    rescale_half_fragments<true, SkipUnit>(output, factors, lane / 4, changed_low, changed_high);
-            } else if (*rescale) {
-                if constexpr (Packed)
-                    rescale_half_fragments<false, SkipUnit>(output, factors, lane / 4);
-                else
-                    flashmla_fp8_std::rescale_output<Traits, BM>(output, factors, lane / 4);
-            }
-        }
-        if constexpr (!MergePublish) publish_shared();
+    if constexpr (!MergePublish) publish_shared();
+    const float next0 = MergePublish ? next_gauge(r0, old_gauge.x) : running_max[r0];
+    const float next1 = MergePublish ? next_gauge(r1, old_gauge.y) : running_max[r1];
+    publish_pv_fragments<Traits, BM, ScoreValues, LaneSum, PLayout>(
+        scores, probabilities, partial_sum, lane, wm, wn, r0, r1, next0, next1, scale, &local);
+    if constexpr (LaneSum) {
+        const float factor0 = MergePublish ? correction(old_gauge.x, next0) : factors[r0];
+        const float factor1 = MergePublish ? correction(old_gauge.y, next1) : factors[r1];
+        local.x = fmaf(denominator.x, factor0, local.x);
+        local.y = fmaf(denominator.y, factor1, local.y);
+        if constexpr (Final) publish_denominator(local);
     }
+    if constexpr (MergePublish) publish_shared();
+    if constexpr (!FirstTile) {
+        if constexpr (SelectivePV) {
+            const unsigned changed_low = UNIF(votes[0]), changed_high = UNIF(votes[1]);
+            if (changed_low | changed_high)
+                rescale_half_fragments<true, SkipUnit>(output, factors, lane / 4, changed_low, changed_high);
+        } else if (*rescale) {
+            if constexpr (Packed)
+                rescale_half_fragments<false, SkipUnit>(output, factors, lane / 4);
+            else
+                flashmla_fp8_std::rescale_output<Traits, BM>(output, factors, lane / 4);
+        }
+    }
+    if constexpr (!MergePublish) publish_shared();
     if constexpr (LaneSum) {
         if constexpr (Final) {
             if (tid < BM) {
@@ -700,7 +657,7 @@ __device__ __forceinline__ void guarded_probability_tile(
         float tile_sum = partial_sum[tid] + partial_sum[BM + tid];
         if constexpr (Traits::QKWarpN == 4)
             tile_sum += partial_sum[2 * BM + tid] + partial_sum[3 * BM + tid];
-        running_sum = refresh ? running_sum * owner_factor + tile_sum : running_sum + tile_sum;
+        running_sum = running_sum * owner_factor + tile_sum;
     }
 }
 
@@ -1409,9 +1366,9 @@ __device__ __forceinline__ bool verify_swa128_body(Params p, char* smem, int tok
         // directly and reduces the two tiles' lane sums together.
         const float mx0 = gauge(r0), mx1 = gauge(r1);
         float2 left, right;
-        publish_pv_fragments<Traits, 64, 16, false, true>(
+        publish_pv_fragments<Traits, 64, 16, true>(
             score0, p0, part0, lane, wm, wn, r0, r1, mx0, mx1, p.sm_scale_log2, &left);
-        publish_pv_fragments<Traits, 64, 16, false, true>(
+        publish_pv_fragments<Traits, 64, 16, true>(
             score1, p1, part1, lane, wm, wn, r0, r1, mx0, mx1, p.sm_scale_log2, &right);
         float x = left.x + right.x, y = left.y + right.y;
         x += __shfl_xor_sync(0xffffffffu, x, 1);
@@ -1599,7 +1556,7 @@ __device__ __forceinline__ void load_compact_verify_q(
     }
 }
 
-template<bool Norm, bool FlatCache, bool Channelwise = false, bool ThreeStage = false, bool Prepared = false, bool RotatedQuery = false, bool Scheduled = false, int GuardMargin = -1, bool PrepareHere = false, bool HalfPV = false, bool CompactVerify = false, bool WideVerify = false, bool LaneSum = false, bool WideFusedKeys = false, ProbabilityLayout PLayout = ProbabilityLayout::Interleaved, bool BalanceKV = false, bool BoostInitialGauge = false, bool FoldWoaScale = false, bool PeelFirst = false, bool LargeWideKV = false, bool KnownComplete = false, bool DeepVLookahead = false, WideStageRotation StageRotation = WideStageRotation::None, int GaugeLead = 0, bool UseNativePrologue = true, bool SequentialPV = false, int ColumnVLead = 0, bool BulkQueryCopy = false, bool BulkSnapshot = false, PVWarpRotation RotatePV = PVWarpRotation::None, bool InterleaveKV = false, bool WholeGatherRow = false, int InitialKeyLead = 2, bool PrefetchResidentQuery = false, SparsePrefetch Prefetch = SparsePrefetch::None, bool AtomicClipVote = false>
+template<bool Norm, bool FlatCache, bool Channelwise = false, bool ThreeStage = false, bool Prepared = false, bool RotatedQuery = false, bool Scheduled = false, bool Guarded = false, bool PrepareHere = false, bool HalfPV = false, bool CompactVerify = false, bool WideVerify = false, bool LaneSum = false, bool WideFusedKeys = false, ProbabilityLayout PLayout = ProbabilityLayout::Interleaved, bool BalanceKV = false, bool FoldWoaScale = false, bool PeelFirst = false, bool LargeWideKV = false, bool KnownComplete = false, bool DeepVLookahead = false, WideStageRotation StageRotation = WideStageRotation::None, int GaugeLead = 0, bool UseNativePrologue = true, bool SequentialPV = false, int ColumnVLead = 0, bool BulkQueryCopy = false, bool BulkSnapshot = false, PVWarpRotation RotatePV = PVWarpRotation::None, bool InterleaveKV = false, bool WholeGatherRow = false, int InitialKeyLead = 2, bool PrefetchResidentQuery = false, SparsePrefetch Prefetch = SparsePrefetch::None>
 __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int* refresh_out, char* smem, int retry_token) {
     constexpr int BM = 64, DQK = 512, DenseThreads = WideVerify ? 512 : Threads, BlockN = WideVerify ? 128 : 64;
     constexpr int PackedPrefix = CompactVerify ? 10 : 16;
@@ -1616,10 +1573,10 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
     static_assert(!LargeWideKV || (WiderCube && CompactVerify && HalfPV && PeelFirst));
     static_assert(Prefetch == SparsePrefetch::None || (LargeWideKV && CompactVerify && !PrepareHere));
     static_assert(!KnownComplete || (WideVerify && !PrepareHere));
-    static_assert(!WideVerify || (!HalfPV && Prepared && Scheduled && RotatedQuery && GuardMargin == 4));
+    static_assert(!WideVerify || (!HalfPV && Prepared && Scheduled && RotatedQuery && Guarded));
     constexpr bool EarlyKV = Scheduled && Prepared && RotatedQuery;
     static_assert(PLayout == ProbabilityLayout::Interleaved ||
-                  (GuardMargin == 4 && EarlyKV));
+                  (Guarded && EarlyKV));
     static_assert(PLayout != ProbabilityLayout::Split || CompactVerify);
     static_assert(!(Prepared || RotatedQuery) || ThreeStage);
     static_assert(!ThreeStage || (Channelwise && FlatCache && !Norm));
@@ -1644,7 +1601,6 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
     using LayoutQ8 = decltype(tile_to_shape(AtomS8{}, Shape<Int<BM>, Int<DQK>>{}));
     using LayoutK8 = decltype(tile_to_shape(AtomS8{}, Shape<Int<BN>, Int<DQK>>{}));
 
-    constexpr bool Guarded = GuardMargin >= 0;
 #if defined(__HGGC_ARCH__) && __HGGC_ARCH__ == 150
     constexpr bool BulkQuery = BulkQueryCopy && !WideVerify;
     constexpr bool ReuseNextKVSlotForQ = PrefetchResidentQuery;
@@ -1690,11 +1646,7 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
     constexpr int TwoSlotBytes = Stages * KTILE + BM * (DQK - Prefix * 32) + BM * BN
         + PreparedCapacity * sizeof(int) + (MaxScratchParts * ScoreParts + 3) * BM * sizeof(float)
         + sizeof(int) + DenseThreads / 32;
-    constexpr int ClipSlots = (VerifyMain + VerifyExtra) / BN;
-    constexpr int ClipBytes = AtomicClipVote ? ClipSlots * sizeof(unsigned) : 0;
-    static_assert(!AtomicClipVote || (CompactVerify && LargeWideKV && DenseThreads == 256));
-    static_assert(!CompactVerify || TwoSlotBytes + ClipBytes + WideShiftBytes <= CompactVerifyShared);
-    auto* tile_clip = reinterpret_cast<unsigned*>(sFlag + 3);
+    static_assert(!CompactVerify || TwoSlotBytes + WideShiftBytes <= CompactVerifyShared);
     static_assert(!WideVerify || TwoSlotBytes <= WideVerifyShared);
     constexpr int PrefixOffset = (TwoSlotBytes + 127) & ~127;
     static_assert(!NativePrefix || (WideVerify && Prepared &&
@@ -1990,10 +1942,6 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
                 }
             }
         }
-    }
-    if constexpr (AtomicClipVote) {
-        // Each tile starts clear and only warps observing clipping write it.
-        if (tid < ClipSlots) tile_clip[tid] = 0;
     }
     if (tid < BM) {
         sRunMax[tid] = NEG_INF;
@@ -2351,13 +2299,12 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
         }
         if constexpr (Guarded) {
             static_assert(EarlyKV && BM == 64 && QK_THREADS == DenseThreads && !SingleTile);
-            guarded_probability_tile<Traits, BM, ScoreValues, GuardMargin, LaneSum, phase == Final, PLayout,
-                                     HalfPV && WideFusedKeys && !LargeWideKV, GuardMargin == 4 &&
-                                         (WideVerify || BalanceKV || BoostInitialGauge), phase == Initial,
+            guarded_probability_tile<Traits, BM, ScoreValues, LaneSum, phase == Final, PLayout,
+                                     HalfPV && WideFusedKeys && !LargeWideKV, phase == Initial,
                                      HalfPV && (BalanceKV || LargeWideKV) && PeelFirst, (GaugeLead > 0),
-                                     CompactVerify && (LargeWideKV || (WideFusedKeys && LaneSum)), AtomicClipVote>(
+                                     CompactVerify && (LargeWideKV || (WideFusedKeys && LaneSum))>(
                 acc_s, acc_o, pP, sPmax, sPsum, sRunMax, owner_sum, denominator, sScale, sFlag,
-                t, wm, wn, lane, r0, r1, qk_scale_log2, gauge, AtomicClipVote ? tile_clip + t : nullptr);
+                wm, wn, lane, r0, r1, qk_scale_log2, gauge);
         } else {
             if (tid < QK_THREADS) {
                 if (tid == 0)
@@ -2394,7 +2341,7 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
                     publish_pv_fragments<Traits, BM, ScoreValues>(
                         acc_s, pP, sPsum, lane, wm, wn, r0, r1, mx0, mx1, qk_scale_log2);
                 } else {
-                    flashmla_fp8_std::quantize_probability<Traits, BM, ScoreValues>(
+                    flashmla_fp8_std::quantize_probability<Traits, BM, ScoreValues, false, false, false, true>(
                         acc_s, tqk, sPt, sPsum, lane, wn, r0, r1, mx0, mx1, qk_scale_log2);
                 }
             }
@@ -2517,7 +2464,7 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
     }
 }
 
-template<bool Norm, bool FlatCache, bool Channelwise = false, bool ThreeStage = false, bool Prepared = false, bool RotatedQuery = false, bool Scheduled = false, int GuardMargin = -1, bool PrepareHere = false, bool HalfPV = false, bool CompactVerify = false, bool WideVerify = false, bool LaneSum = false, bool WideFusedKeys = false, ProbabilityLayout PLayout = ProbabilityLayout::Interleaved, bool BalanceKV = false, bool BoostInitialGauge = false, bool FoldWoaScale = false, bool PeelFirst = false, bool LargeWideKV = false, bool DeepVLookahead = false, WideStageRotation StageRotation = WideStageRotation::None, int GaugeLead = 0, bool UseNativePrologue = true, bool SequentialPV = false, int ColumnVLead = 0, bool BulkQueryCopy = false, bool BulkSnapshot = false, PVWarpRotation RotatePV = PVWarpRotation::None, bool InterleaveKV = false, bool WholeGatherRow = false, int InitialKeyLead = 2, bool PrefetchResidentQuery = false, SparsePrefetch Prefetch = SparsePrefetch::None, bool AtomicClipVote = false>
+template<bool Norm, bool FlatCache, bool Channelwise = false, bool ThreeStage = false, bool Prepared = false, bool RotatedQuery = false, bool Scheduled = false, bool Guarded = false, bool PrepareHere = false, bool HalfPV = false, bool CompactVerify = false, bool WideVerify = false, bool LaneSum = false, bool WideFusedKeys = false, ProbabilityLayout PLayout = ProbabilityLayout::Interleaved, bool BalanceKV = false, bool FoldWoaScale = false, bool PeelFirst = false, bool LargeWideKV = false, bool DeepVLookahead = false, WideStageRotation StageRotation = WideStageRotation::None, int GaugeLead = 0, bool UseNativePrologue = true, bool SequentialPV = false, int ColumnVLead = 0, bool BulkQueryCopy = false, bool BulkSnapshot = false, PVWarpRotation RotatePV = PVWarpRotation::None, bool InterleaveKV = false, bool WholeGatherRow = false, int InitialKeyLead = 2, bool PrefetchResidentQuery = false, SparsePrefetch Prefetch = SparsePrefetch::None>
 __global__ __launch_bounds__(WideVerify ? 512 : Threads, WideVerify ? 1 : CompactVerify ? 3 : 2)
 void mega_fp8_decode_kernel(Params p, int n_tiles, int* rows) {
 
@@ -2532,13 +2479,13 @@ void mega_fp8_decode_kernel(Params p, int n_tiles, int* rows) {
         constexpr unsigned Complete = 0x83ff0802u;
         if ((descriptor & CountsAndValidity) == Complete) {
             mega_fp8_decode_body<Norm, FlatCache, Channelwise, ThreeStage, Prepared, RotatedQuery,
-                                 Scheduled, GuardMargin, PrepareHere, HalfPV, CompactVerify, WideVerify, LaneSum, WideFusedKeys, PLayout, BalanceKV, BoostInitialGauge, FoldWoaScale, PeelFirst, LargeWideKV, true, DeepVLookahead, StageRotation, GaugeLead, UseNativePrologue, SequentialPV, ColumnVLead, BulkQueryCopy, BulkSnapshot, RotatePV, InterleaveKV, WholeGatherRow, InitialKeyLead, PrefetchResidentQuery, Prefetch, AtomicClipVote>(
+                                 Scheduled, Guarded, PrepareHere, HalfPV, CompactVerify, WideVerify, LaneSum, WideFusedKeys, PLayout, BalanceKV, FoldWoaScale, PeelFirst, LargeWideKV, true, DeepVLookahead, StageRotation, GaugeLead, UseNativePrologue, SequentialPV, ColumnVLead, BulkQueryCopy, BulkSnapshot, RotatePV, InterleaveKV, WholeGatherRow, InitialKeyLead, PrefetchResidentQuery, Prefetch>(
                 p, n_tiles, rows, smem, -1);
             return;
         }
     }
     mega_fp8_decode_body<Norm, FlatCache, Channelwise, ThreeStage, Prepared, RotatedQuery,
-                         Scheduled, GuardMargin, PrepareHere, HalfPV, CompactVerify, WideVerify, LaneSum, WideFusedKeys, PLayout, BalanceKV, BoostInitialGauge, FoldWoaScale, PeelFirst, LargeWideKV, false, DeepVLookahead, StageRotation, GaugeLead, UseNativePrologue, SequentialPV, ColumnVLead, BulkQueryCopy, BulkSnapshot, RotatePV, InterleaveKV, WholeGatherRow, InitialKeyLead, PrefetchResidentQuery, Prefetch, AtomicClipVote>(
+                         Scheduled, Guarded, PrepareHere, HalfPV, CompactVerify, WideVerify, LaneSum, WideFusedKeys, PLayout, BalanceKV, FoldWoaScale, PeelFirst, LargeWideKV, false, DeepVLookahead, StageRotation, GaugeLead, UseNativePrologue, SequentialPV, ColumnVLead, BulkQueryCopy, BulkSnapshot, RotatePV, InterleaveKV, WholeGatherRow, InitialKeyLead, PrefetchResidentQuery, Prefetch>(
         p, n_tiles, rows, smem, -1);
 }
 
@@ -2582,7 +2529,7 @@ void retry_half_pv_rows(Params p, int n_tiles) {
         if constexpr (WindowOnly) {
             verify_swa128_body<false>(p, smem, token);
         } else {
-            mega_fp8_decode_body<false, true, true, true, true, true, true, 4,
+            mega_fp8_decode_body<false, true, true, true, true, true, true, true,
                                  false, false, false, false, false, WideRecovery>(
                 p, n_tiles, nullptr, smem, token);
         }
@@ -2827,7 +2774,7 @@ void mega_fp8_compact_std_kernel(Params p, int n_tiles) {
                 publish_pv_fragments<Traits, BM, ScoreValues>(
                     acc_s, pP, sPsum, lane, wm, wn, r0, r1, mx0, mx1, qk_scale_log2);
             } else {
-                flashmla_fp8_std::quantize_probability<Traits, BM, ScoreValues>(
+                flashmla_fp8_std::quantize_probability<Traits, BM, ScoreValues, false, false, false, true>(
                     acc_s, tqk, sPt, sPsum, lane, wn, r0, r1, mx0, mx1, qk_scale_log2);
             }
         }
@@ -2940,13 +2887,13 @@ void launch_native_fp8(const Params& p) {
     C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-int guarded_probability_margin() {
-    static const int margin = [] {
+GuardMode guard_mode() {
+    static const GuardMode mode = [] {
         const char* setting = std::getenv("FLASHMLA_NATIVE_FP8_GUARDED_SOFTMAX");
-        if (!setting || std::strcmp(setting, "1") == 0) return 4;
-        return std::strcmp(setting, "strict") == 0 ? 0 : -1;
+        if (!setting || std::strcmp(setting, "1") == 0) return GuardMode::Optimized;
+        return std::strcmp(setting, "strict") == 0 ? GuardMode::Strict : GuardMode::Disabled;
     }();
-    return margin;
+    return mode;
 }
 
 static bool half_pv_enabled(bool window_only) {
@@ -2960,7 +2907,7 @@ static bool is_large_sparse_verify(const Params& p, bool rotated_query) {
 }
 
 bool guarded_fp8_verify(const Params& p, bool rotated_query) {
-    return is_large_sparse_verify(p, rotated_query) && guarded_probability_margin() >= 0;
+    return is_large_sparse_verify(p, rotated_query) && guard_mode() != GuardMode::Disabled;
 }
 
 void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, bool refresh, bool rotated_query) {
@@ -2974,25 +2921,24 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
     const bool use_scheduled = rows && rotated_query && p.topk == 128 && p.extra_topk == 512
         && width == 640 && pitch == 672
         && p.s_q >= 32 && p.s_q <= 2048 && power_of_two_rows;
-    const int margin = use_scheduled ? guarded_probability_margin() : -1;
+    const GuardMode mode = use_scheduled ? guard_mode() : GuardMode::Disabled;
     const bool aligned_query = (reinterpret_cast<uintptr_t>(p.q) & 127) == 0 && (p.stride_q_s_q & 127) == 0;
     const bool aligned_snapshot = (reinterpret_cast<uintptr_t>(rows) & 127) == 0;
     // Fold the snapshot launch into the first attention CTA at 32 or 64 Q rows.
     // Later layers consume the snapshot through the normal prepared path.
-    if (margin >= 0 && refresh && p.s_q <= 64) {
-        const bool wide = margin == 4 && p.s_q == 32;
+    if (mode != GuardMode::Disabled && refresh && p.s_q <= 64) {
+        const bool wide = mode == GuardMode::Optimized && p.s_q == 32;
         auto fused = wide
-            ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, true, false, false, true, true, false, ProbabilityLayout::Matrix>
-            : margin == 0 ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 0, true>
-                          : mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, true>;
+            ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, true, false, false, true, true, false, ProbabilityLayout::Matrix>
+            : mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, true>;
         if (p.s_q == 64) {
             // Use the same KV layout as subsequent BS16 layers. Keep the
             // strict reduction order; the opt-in path already uses lane sums.
-            fused = margin == 0
-                ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 0, true, false, false, false, false, true>
-                : mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4,
+            fused = mode == GuardMode::Strict
+                ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, true, false, false, false, false, true>
+                : mega_fp8_decode_kernel<false, true, true, true, true, true, true, true,
                                          true, false, false, false, true, false,
-                                         ProbabilityLayout::Interleaved, false, true>;
+                                         ProbabilityLayout::Interleaved, false>;
         }
         const int shared = wide ? WideVerifyShared : Shared;
         C10_CUDA_CHECK(hggcFuncSetAttribute(fused, hggcFuncAttributeMaxDynamicSharedMemorySize, shared));
@@ -3001,7 +2947,7 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
         return;
     }
     if (refresh) {
-        auto prepare = margin >= 0 ? prepare_sparse_rows<true> : prepare_sparse_rows<false>;
+        auto prepare = mode != GuardMode::Disabled ? prepare_sparse_rows<true> : prepare_sparse_rows<false>;
         prepare<<<p.s_q, Threads, 0, p.stream>>>(p, width, pitch, rows);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
@@ -3013,20 +2959,20 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
 
     // At BS8 the 32 prepared rows fit in one wave, so wider key tiles
     // amortize softmax synchronization without displacing another CTA.
-    if (margin == 4 && p.s_q == 32) {
+    if (mode == GuardMode::Optimized && p.s_q == 32) {
         auto wide = aligned_snapshot
-            ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, false, false,
-                true, true, false, ProbabilityLayout::Matrix, false, false, false, false, false, false,
+            ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, false, false, false,
+                true, true, false, ProbabilityLayout::Matrix, false, false, false, false, false,
                 WideStageRotation::None, 0, true, false, 0, false, true>
-            : mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, false, false,
+            : mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, false, false, false,
                 true, true, false, ProbabilityLayout::Matrix>;
         if (aligned_query && aligned_snapshot) {
             // The 512-thread verify CTA has room for the first eight Q
             // fragments. Transfer them with the snapshot and retain the
             // remaining Q fragments in registers during the copy.
-            wide = mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4,
+            wide = mega_fp8_decode_kernel<false, true, true, true, true, true, true, true,
                     false, false, false, true, true, false, ProbabilityLayout::Matrix,
-                    false, false, false, false, false, false, WideStageRotation::None,
+                    false, false, false, false, false, WideStageRotation::None,
                     0, true, false, 0, true, true>;
         }
         C10_CUDA_CHECK(hggcFuncSetAttribute(wide, hggcFuncAttributeMaxDynamicSharedMemorySize, WideVerifyShared));
@@ -3037,50 +2983,50 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
     // Lane-local sums save shuffle and TSM work at medium graph batches.
     const bool lane_sum = p.s_q >= 64 && p.s_q <= 512;
     const bool wide_half_pv = p.s_q == 256;
-    if (margin == 4 && (wide_half_pv || p.s_q >= 512) && p.per_token_scale
+    if (mode == GuardMode::Optimized && (wide_half_pv || p.s_q >= 512) && p.per_token_scale
         && p.n_wv_group == 8 && half_pv_enabled(false)) {
         // At 256 rows the wider KV swizzle improves the compact packed PV path.
         auto main = wide_half_pv
-            ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                                     false, true, true, ProbabilityLayout::Split, false, false, true>
+            ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, false, true, true,
+                                     false, true, true, ProbabilityLayout::Split, false, true>
             : p.s_q == 512
-                ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                                         false, true, false, ProbabilityLayout::Split, true, false, true>
-                : mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                                         false, true, false, ProbabilityLayout::Split, true, false, false, true>;
+                ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, false, true, true,
+                                         false, true, false, ProbabilityLayout::Split, true, true>
+                : mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, false, true, true,
+                                         false, true, false, ProbabilityLayout::Split, true, false, true>;
         if (p.s_q >= 1024 && (reinterpret_cast<uintptr_t>(p.kv) & 127) == 0) {
             main = p.s_q == 1024
-                ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                    false, true, true, ProbabilityLayout::Split, false, true, false, true, true, true,
+                ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, false, true, true,
+                    false, true, true, ProbabilityLayout::Split, false, false, true, true, true,
                     WideStageRotation::LaunchGroup, 2, true, true, 0, false, false,
                     PVWarpRotation::XorCTA, false, true, 3>
-                : mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                    false, true, true, ProbabilityLayout::Split, false, true, false, true, true, false,
+                : mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, false, true, true,
+                    false, true, true, ProbabilityLayout::Split, false, false, true, true, false,
                     WideStageRotation::AlternatingCTA, 5>;
             if (p.s_q == 1024 && aligned_query)
-                main = mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                    false, true, true, ProbabilityLayout::Split, false, true, false, true, true, true,
+                main = mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, false, true, true,
+                    false, true, true, ProbabilityLayout::Split, false, false, true, true, true,
                     WideStageRotation::LaunchGroup, 2, true, true, 0, false, false,
-                    PVWarpRotation::XorCTA, false, true, 3, false, SparsePrefetch::DuringSwa, true>;
+                    PVWarpRotation::XorCTA, false, true, 3, false, SparsePrefetch::DuringSwa>;
             if (p.s_q == 2048 && aligned_snapshot)
-                main = mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                    false, true, true, ProbabilityLayout::Split, false, true, false, true, true, false,
+                main = mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, false, true, true,
+                    false, true, true, ProbabilityLayout::Split, false, false, true, true, false,
                     WideStageRotation::AlternatingCTA, 5, true, false, 0, false, true,
                     PVWarpRotation::LaunchGroup>;
             if (aligned_query && aligned_snapshot && p.s_q == 2048)
-                main = mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                    false, true, true, ProbabilityLayout::Split, false, true, false, true, true, false,
+                main = mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, false, true, true,
+                    false, true, true, ProbabilityLayout::Split, false, false, true, true, false,
                     WideStageRotation::AlternatingCTA, 3, true, false, 0, false, false,
                     PVWarpRotation::LaunchGroup, false, false, 2, true, SparsePrefetch::BeforeSwa>;
         } else if (p.s_q == 512 && (reinterpret_cast<uintptr_t>(p.kv) & 127) == 0) {
             // Use the wider KV stage while keeping the original SWA key order.
-            main = mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                false, true, true, ProbabilityLayout::Split, false, true, true, true, true, true,
+            main = mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, false, true, true,
+                false, true, true, ProbabilityLayout::Split, false, true, true, true, true,
                 WideStageRotation::AlternatingCTA, 2, false, false, 0, false, false,
                 PVWarpRotation::LaunchGroup, false, true>;
             if (aligned_query)
-                main = mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, true, true,
-                    false, true, true, ProbabilityLayout::Split, false, true, true, true, true, true,
+                main = mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, false, true, true,
+                    false, true, true, ProbabilityLayout::Split, false, true, true, true, true,
                     WideStageRotation::AlternatingCTA, 2, false, false, 6, false, false,
                     PVWarpRotation::LaunchGroup, false, true, 2, true>;
         }
@@ -3109,7 +3055,7 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
     const int shared = rows ? Shared : ThreeStageShared;
     const bool window_verify = p.s_q == 32 || p.s_q == 64 || p.s_q == 128 || p.s_q >= 256;
     if (!rows && rotated_query && window_verify && p.topk == 128 && !p.extra_kv && !p.extra_topk) {
-        if ((p.s_q == 64 || p.s_q == 128) && guarded_probability_margin() == 4 && half_pv_enabled(true)) {
+        if ((p.s_q == 64 || p.s_q == 128) && guard_mode() == GuardMode::Optimized && half_pv_enabled(true)) {
             auto window = p.s_q == 64 ? verify_swa128<true, false, false, true, 8>
                                       : verify_swa128<true, false, false, true>;
             C10_CUDA_CHECK(hggcFuncSetAttribute(window, hggcFuncAttributeMaxDynamicSharedMemorySize, Shared));
@@ -3117,7 +3063,7 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
             C10_CUDA_KERNEL_LAUNCH_CHECK();
             return;
         }
-        if (p.s_q >= 256 && p.s_q % 4 == 0 && guarded_probability_margin() == 4
+        if (p.s_q >= 256 && p.s_q % 4 == 0 && guard_mode() == GuardMode::Optimized
             && half_pv_enabled(true)) {
             // Both key tiles, probability tiles and the packed epilogue
             // fit three such arenas in the M890P's 256 KiB of TSM.
@@ -3142,33 +3088,33 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
     }
     auto kernel = mega_fp8_decode_kernel<false, true, true, true, false, true>;
     if (use_scheduled) {
-        switch (margin) {
-            case 0:
-                kernel = mega_fp8_decode_kernel<false, true, true, true, true, true, true, 0>;
+        switch (mode) {
+            case GuardMode::Strict:
+                kernel = mega_fp8_decode_kernel<false, true, true, true, true, true, true, true>;
                 break;
-            case 4:
+            case GuardMode::Optimized:
                 if (p.s_q == 64) {
                     kernel = aligned_query
-                        ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4,
+                        ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, true,
                             false, false, false, false, true, false, ProbabilityLayout::Matrix,
-                            false, true, false, false, false, false, WideStageRotation::None, 2, true, false, 1, true>
-                        : mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4,
+                            false, false, false, false, false, WideStageRotation::None, 2, true, false, 1, true>
+                        : mega_fp8_decode_kernel<false, true, true, true, true, true, true, true,
                             false, false, false, false, true, false, ProbabilityLayout::Matrix,
-                            false, true, false, false, false, false, WideStageRotation::None, 2, true, false, 1>;
+                            false, false, false, false, false, WideStageRotation::None, 2, true, false, 1>;
                     break;
                 }
                 if (lane_sum && p.s_q <= 256) {
                     kernel = p.s_q == 128
-                        ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, false, false,
-                            false, true, false, ProbabilityLayout::Matrix, false, false, false, false, false, false,
+                        ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, false, false, false,
+                            false, true, false, ProbabilityLayout::Matrix, false, false, false, false, false,
                             WideStageRotation::None, 5, true, false, 0, false, false, PVWarpRotation::None, true>
-                        : mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, false, false,
+                        : mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, false, false, false,
                             false, true, false, ProbabilityLayout::Matrix>;
                     break;
                 }
                 kernel = lane_sum
-                    ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4, false, false, false, false, true>
-                    : mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4>;
+                    ? mega_fp8_decode_kernel<false, true, true, true, true, true, true, true, false, false, false, false, true>
+                    : mega_fp8_decode_kernel<false, true, true, true, true, true, true, true>;
                 break;
             default:
                 kernel = mega_fp8_decode_kernel<false, true, true, true, true, true, true>;

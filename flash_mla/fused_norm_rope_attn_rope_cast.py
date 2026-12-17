@@ -209,10 +209,10 @@ def decode(
             tokens, disabled Q normalization, flat KV pools, at most 768
             padded entries, and num_per_channels=4096.
             On M890P, eligible SWA128 plus top-512 verify shapes use
-            guarded probabilities with exponent headroom by default.
+            guarded probabilities with a rounded-up log2 peak by default.
             Eligible mixed and standalone SWA128 shapes use FP16 PV
             accumulation. Set FLASHMLA_NATIVE_FP8_GUARDED_SOFTMAX to "strict"
-            for the original probability rounding and FP32 PV or "0" to
+            for the FP32 PV schedule or "0" to
             disable guarded quantization. FLASHMLA_NATIVE_FP8_HALF_PV
             defaults to "all" and accepts "1" for mixed layers only or "0"
             for FP32 PV. All modes use the supplied scalar Q and KV scales.
