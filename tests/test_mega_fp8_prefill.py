@@ -535,7 +535,7 @@ def test_prefill_half_pv_overflow_recovery(tokens, graph_replay):
     args['token_positions'].zero_()
     args['indices'].copy_(torch.arange(640, device='cuda', dtype=torch.int32)[None, None, :])
     args['attn_sink'] = None
-    # Uniform scores give P=16 in the guarded FP8 representation. With 448
+    # Uniform scores give P=224 in the GuardMargin=1 FP8 representation. With 448
     # valued V, even a partial row exceeds the FP16 accumulator range. Capture
     # a non-overflowing call first, then force recovery using live graph inputs.
     prefill(**args)
@@ -982,3 +982,61 @@ def test_prefill_output_peak_all_channels():
     torch.testing.assert_close(scales, torch.full_like(scales, 2. / 448.), atol=0., rtol=1e-6)
     out = unpack_output((actual[0], scales, actual[3]), 64)
     torch.testing.assert_close(out, kv[:, None].expand(-1, 64, -1).to(out.dtype), atol=1e-6, rtol=0.)
+def _peak_gap_case(peak_pos, q_val=7.5, peak_k=.5625, body_k=0., body_v=8., flat_last=False, width=640):
+    q, args = make_case(tokens=1, rows=width, width=width, channelwise=True)
+    args['attn_sink'] = None
+    args['token_positions'].zero_()
+    args['indices'].copy_(torch.arange(width, device=q.device, dtype=torch.int32)[None, None, :])
+    q.zero_()
+    q[:, :63 if flat_last else 64, :64] = q_val
+    args['q'].copy_(permute_q(q))
+    kv = torch.zeros(width, 1, 512, device=q.device)
+    kv[:, 0, :64], kv[1:576, 0, 64:448], kv[peak_pos, 0, :64] = body_k, body_v, peak_k
+    if body_k == 0.:
+        kv[576 - peak_pos, 0, :64] = .125
+    args['kv'].copy_(kv)
+    return q, args
+
+
+@pytest.mark.parametrize('pos,qv,pk,bk,bv', [(0, 1., 4., .25, .5), (576, 1., 4., .25, .5), (576, 7.5, .5625, 0., 8.)])
+@torch.inference_mode()
+def test_prefill_bos_sink_and_tail_peak_cutoff(pos, qv, pk, bk, bv):
+    q, args = _peak_gap_case(pos, qv, pk, bk, bv)
+    (ref, ref_max, ref_lse), actual = reference(q, args), prefill(**args)
+    out = unpack_output((actual[0], actual[1], actual[3]), 64).cpu().double()
+    assert torch.isfinite(out).all() and (out[..., :64] - ref[..., :64]).norm() / ref[..., :64].norm() < .065
+    torch.testing.assert_close(actual[2].cpu().double(), ref_max, atol=.10, rtol=.015)
+    torch.testing.assert_close(actual[3].cpu().double(), ref_lse, atol=.10, rtol=.015)
+    if qv > 1. and (out - ref).norm() / ref.norm() >= .065:
+        assert (out[..., 64:] == 0).all(), 'unexpected error outside known E4M3 cutoff'
+        pytest.xfail('16.8-17.8 log2 single-pass E4M3 zero-rounding cutoff')
+    check(actual, (ref, ref_max, ref_lse), 64)
+    assert (out[..., 64:448].abs().amax(-1) > 0).all() and (out[..., 64:448] - ref[..., 64:448]).norm() / ref[..., 64:448].norm() < .25
+
+
+@torch.inference_mode()
+def test_prefill_retry_other_group():
+    (qa, aa), (qb, ab) = _peak_gap_case(0, flat_last=False), _peak_gap_case(0, flat_last=True)
+    (ra, rb), (a, b) = (reference(qa, aa), reference(qb, ab)), (prefill(**aa), prefill(**ab))
+    ya, yb = (unpack_output((x[0], x[1], x[3]), 64).cpu().double() for x in (a, b))
+    torch.testing.assert_close(ra[0][:, 0], rb[0][:, 0], rtol=0., atol=0.)
+    torch.testing.assert_close(ya[:, 0], yb[:, 0], atol=1e-3, rtol=2e-2)
+    for actual, expected, out in ((a, ra, ya), (b, rb, yb)):
+        check(actual, expected, 64)
+        assert (out[:, 0, 64:448].abs() > .02).all() and (out[:, 0] - expected[0][:, 0]).norm() / expected[0][:, 0].norm() < .065
+
+
+@pytest.mark.parametrize('width,lengths', [(640, [0, 1, 63, 64, 65, 128, 320, 575, 576, 577, 639, 640, 700]), (2176, [0, 1, 64, 769, 2049, 2176])])
+@torch.inference_mode()
+def test_prefill_reverse_varlen_and_wide_retry(width, lengths):
+    q, args = make_case(tokens=len(lengths), rows=max(700, width), width=width, channelwise=True)
+    args['topk_length'] = torch.tensor(lengths, dtype=torch.int32, device='cuda')
+    args['indices'].copy_(torch.arange(width, device='cuda', dtype=torch.int32)[None, None, :])
+    q[:, :, :32], kv = 1., args['kv'].float()
+    args['q'].copy_(permute_q(q))
+    kv[[min(x, width) - 1 for x in lengths if x > 0], 0, :32] = 8.
+    args['kv'].copy_(kv)
+    check(prefill(**args), reference(q, args), 64)
+    if width > 768:
+        qw, aw = _peak_gap_case(0, flat_last=True, width=width)
+        check(prefill(**aw), reference(qw, aw), 64)

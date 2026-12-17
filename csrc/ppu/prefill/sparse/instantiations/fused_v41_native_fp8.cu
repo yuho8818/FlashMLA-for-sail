@@ -165,10 +165,11 @@ struct StreamIndices {
         // width alias element zero and are discarded by the length mask
         // before validating IDs, even for the separate first-tile copy.
         if (p.topk > 0) {
+            const int last_base = ((p.topk - 1) / 64) * 64;
             auto read = [&](int i) { return row[i < p.topk ? i : 0]; };
             CUTE_UNROLL
             for (int r = 1; r >= 0; --r)
-                first[r] = read((tid >> 3) + 32 * r);
+                first[r] = read(last_base + (tid >> 3) + 32 * r);
             CUTE_UNROLL
             for (int j = 2; j >= 0; --j)
                 rows[j] = read(tid + j * Threads);
@@ -554,7 +555,7 @@ __device__ __forceinline__ unsigned publish_pv_fragments(
 }
 
 // On a potentially clipped tile all heads recompute their probabilities at the
-// updated exponent. The four-bit exponent margin reduces repeat repairs and
+// updated exponent. The guarded exponent margin reduces repeat repairs and
 // changes rounding for probabilities that enter the E4M3 subnormal range.
 __device__ __forceinline__ float2 unpack_verify_half(uint32_t word) {
     return __half22float2(*reinterpret_cast<const __half2*>(&word));
@@ -633,8 +634,9 @@ __device__ __forceinline__ void guarded_probability_tile(
             // Four lanes share two heads. Compute one peak per lane and
             // broadcast the even/odd pair without another CTA barrier.
             const int row = (lane & 1) ? r1 : r0;
-            const float peak = fmaxf(partial_max[row], partial_max[BM + row]) * scale;
-            const float val = peak > NEG_INF ? ceilf(peak) + float(Margin) : NEG_INF;
+            const float raw_peak = fmaxf(partial_max[row], partial_max[BM + row]);
+            const float peak = raw_peak * scale;
+            const float val = raw_peak > NEG_INF ? ceilf(peak) + float(Margin) : NEG_INF;
             lane_max.x = __shfl_sync(0xffffffffu, val, lane & ~3);
             lane_max.y = __shfl_sync(0xffffffffu, val, (lane & ~3) + 1);
             // The vote barrier orders these stores before refresh or output.
@@ -694,8 +696,9 @@ __device__ __forceinline__ void guarded_probability_tile(
         __syncthreads();
         if (tid < BM) {
             const float old = running_max[tid];
-            const float peak = fmaxf(partial_max[tid], partial_max[BM + tid]) * scale;
-            const float next = peak > old ? ceilf(peak) + float(Margin) : old;
+            const float raw_peak = fmaxf(partial_max[tid], partial_max[BM + tid]);
+            const float peak = raw_peak * scale;
+            const float next = (raw_peak > NEG_INF && peak > old) ? ceilf(peak) + float(Margin) : old;
             const float factor = old == NEG_INF ? 1.f : exp2f(old - next);
             running_max[tid] = next;
             owner_factor = factor;
@@ -1314,10 +1317,13 @@ __device__ __forceinline__ void prepare_q_unit_compact(const Params& p, int toke
         CUTE_UNROLL
         for (int j = 0; j < 3; ++j)
             rows[j] = thread + j * CTAThreads < length ? indices->rows[j] : -1;
+        const int first_base = length > 0 ? ((length - 1) / 64) * 64 : 0;
+        const int default_base = p.topk > 0 ? ((p.topk - 1) / 64) * 64 : 0;
+        const int* row_ptr = p.indices + int64_t(token) * p.stride_indices_s_q;
         CUTE_UNROLL
         for (int r = 0; r < 2; ++r) {
-            const int i = (thread >> 3) + 32 * r;
-            const int id = i < length ? indices->first[r] : -1;
+            const int i = first_base + (thread >> 3) + 32 * r;
+            const int id = i < length ? (first_base == default_base ? indices->first[r] : __ldg(row_ptr + i)) : -1;
             ids[r] = unsigned(id) < unsigned(p.s_kv) ? id : -1;
         }
     }
@@ -1638,7 +1644,7 @@ __device__ __forceinline__ void mega_fp8_attention_body(Params p, int n_tiles, i
         active_tiles = max(1, valid_tiles);
     };
     auto source_tile = [&](int tile) {
-        if constexpr (StreamingPrefill) return tile;
+        if constexpr (Prefill && Guarded) return active_tiles - 1 - tile;
         return valid_tiles == 0 ? 0
             : tile < main_tiles ? tile : main_padded_tiles + tile - main_tiles;
     };
@@ -1850,11 +1856,11 @@ __device__ __forceinline__ void mega_fp8_attention_body(Params p, int n_tiles, i
             panel_delta = RotateLead ? read_delta : UNIF((t & 1) ? LeadGap / 16 : 0);
             if constexpr (phase == Interior) {
                 // Fetch indices before waiting for the previous KV refill.
-                const int* rows = sIdx + (t + 1) * BN;
+                const int next_tile = source_tile(t + 1);
+                const int* rows = sIdx + next_tile * BN;
                 next_rows[0] = rows[tid / 8];
                 next_rows[1] = rows[tid / 8 + 32];
-                next_full = RotateLead ? ((full_tiles >> 1) & (1u << t)) != 0
-                                       : (full_tiles & (1u << (t + 1))) != 0;
+                next_full = (full_tiles & (1u << next_tile)) != 0;
                 const int next_delta = RotateLead ? write_delta : UNIF((t & 1) ? 0 : LeadGap);
                 if constexpr (SplitKV) {
                     // Tile t-1 can read the rotating slot throughout PV.
@@ -2460,7 +2466,7 @@ void mega_fp8_prefill_kernel(Params p, int n_tiles) {
 __global__ __launch_bounds__(Threads, 3)
 void mega_fp8_stream_prefill_kernel(Params p, int n_tiles) {
     mega_fp8_attention_body<false, true, true, false, false, false, false,
-                           4, true, true, true>(p, n_tiles);
+                           1, true, true, true>(p, n_tiles);
 }
 
 // A warp scans eight scales per token. Interleave tokens across blocks
@@ -2504,7 +2510,7 @@ void retry_prefill_half_rows(Params p, int n_tiles) {
     do {
         const int row = (__ffs(static_cast<int>(bits)) - 1) / Lanes;
         const int token = token_of(row);
-        mega_fp8_attention_body<false, true, true, false, false, false, false, 4, true, false>(p, n_tiles, token);
+        mega_fp8_attention_body<false, true, true, false, false, false, false, 1, true, false>(p, n_tiles, token);
         bits &= ~(RowMask << (Lanes * row));
         if (bits) __syncthreads();
     } while (bits);
@@ -2529,7 +2535,7 @@ static void launch_prefill_fp8(const Params& p) {
             }
             const bool compact = p.topk <= ThreeStageMaxIndices;
             auto kernel = compact ? mega_fp8_stream_prefill_kernel
-                                  : mega_fp8_prefill_kernel<false, true, true, 4, true>;
+                                  : mega_fp8_prefill_kernel<false, true, true, 1, true>;
             const int shared = compact ? PipelineShared : Shared;
             C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared));
             kernel<<<p.s_q, Threads, shared, p.stream>>>(p, (p.topk + 63) / 64);
