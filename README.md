@@ -136,6 +136,7 @@ Run the fused and unfused tests together with
 
 ```bash
 python -m pytest -q tests/test_sparse_quantized.py
+```
 
 ### V4.1 fused FP8 Mega decode
 

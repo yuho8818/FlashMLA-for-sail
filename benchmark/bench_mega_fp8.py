@@ -14,7 +14,9 @@ import torch
 import flash_mla_cuda
 from flash_mla.fused_norm_rope_attn_rope_cast import decode
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tests'))
+ROOT = Path(__file__).resolve().parents[1]
+KERNEL = ROOT / 'csrc/ppu/decode/sparse/instantiations/fused_v41_native_fp8.cu'
+sys.path.insert(0, str(ROOT / 'tests'))
 from test_mega_fp8 import check, permute_q, reference
 
 
@@ -74,10 +76,10 @@ def main():
                    cache_policy='warm reuse; independent sparse histories per request; full long-context pool allocated',
                    preparation_excluded='synthetic input/cache quantization, graph capture, allocations, reference',
                    binary_sha256=hashlib.sha256(Path(flash_mla_cuda.__file__).read_bytes()).hexdigest(),
-                   kernel_sha256=hashlib.sha256((Path(__file__).resolve().parents[1] / 'csrc/ppu/prefill/sparse/fused_norm_rope_attn_rope_cast_fwd/core_attn/kernel_fp8.cu').read_bytes()).hexdigest(),
+                   kernel_sha256=hashlib.sha256(KERNEL.read_bytes()).hexdigest(),
                    benchmark_sha256=hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
-                   source_head=subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip(),
-                   diff_sha256=hashlib.sha256(subprocess.check_output(['git', 'diff', 'HEAD'])).hexdigest(),
+                   source_head=subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True).strip(),
+                   diff_sha256=hashlib.sha256(subprocess.check_output(['git', 'diff', 'HEAD'], cwd=ROOT)).hexdigest(),
                    results=[])
     for s in opts.queries:
         q = torch.randn(b * s, h, 512, device='cuda', dtype=torch.bfloat16) * 0.3
