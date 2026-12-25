@@ -303,6 +303,15 @@ def decode(
             raise ValueError("Sparse row snapshots require V4.1 native FP8 channelwise decode")
         backend_decode = _backend.fused_norm_rope_attn_rope_cast_decode_fp8_rows
         scale_args += (sparse_rows.tensor,)
+    if (
+        sparse_rows is not None
+        and getattr(sparse_rows, "mxfp4_output", False)
+        and q.shape == (256, 32, 64, 16)
+        and indices_in_kvcache.shape[-1] == 128
+        and extra_indices_in_kvcache is not None
+        and extra_indices_in_kvcache.shape[-1] == 512
+    ):
+        num_per_channels = 8192
     result = backend_decode(
         q, k_cache, indices_in_kvcache, sm_scale, d_v,
         attn_sink, topk_length,

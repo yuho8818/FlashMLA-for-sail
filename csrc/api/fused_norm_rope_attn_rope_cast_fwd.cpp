@@ -986,9 +986,11 @@ std::vector<at::Tensor> fused_decode_impl(
     const auto q = rotated_query ? query.view({query.size(0), 64, 512}) : query;
     KU_CHECK_DEVICE(q);
     at::cuda::CUDAGuard guard(q.device());
+    // Reserve an otherwise invalid selector for the prepared MXFP4 output.
+    const bool mxfp4_output = num_per_channels == 8192;
     auto p = make_fused_params(FwdMode::Decode, q, sm_scale, d_v, attn_sink, topk_length, enable_q_norm,
         rms_norm_eps, token_positions, is_rope_neox_style, rope_dim, cos_sin_cache,
-        n_wv_group, num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0,
+        n_wv_group, mxfp4_output ? 4096 : num_per_channels, use_tma_aligned_col_major_sf, round_sf, use_packed_ue8m0,
         native_compute, rotated_query);
     const bool native_v41 = native_compute && p.d_qk == 512;
     TORCH_CHECK(!prepared_rows || native_v41, "Sparse row snapshots require native V4.1 decode");
@@ -1108,7 +1110,19 @@ std::vector<at::Tensor> fused_decode_impl(
     TORCH_CHECK(int64_t(p.topk) + p.extra_topk + 63 <= std::numeric_limits<int>::max(),
                 "Combined topk exceeds the kernel index range");
 
-    auto [out, out_sf] = allocate_fused_output(p, q);
+    at::Tensor out, out_sf;
+    if (mxfp4_output) {
+        TORCH_CHECK(native_v41 && rotated_query && prepared_rows && p.s_q == 256
+            && p.n_wv_group == 8 && p.wv_group_size == 8 && p.topk == 128 && p.extra_topk == 512,
+            "MXFP4 output requires 256-row H64 prepared native Verify");
+        p.mxfp4_output = true;
+        out = torch::empty({p.s_q * p.n_wv_group, 2048}, q.options().dtype(at::kByte));
+        out_sf = torch::empty({64, p.s_q * p.n_wv_group}, q.options().dtype(at::kUInt16));
+        p.out_fp8 = out.data_ptr<uint8_t>();
+        p.out_sf = reinterpret_cast<uint32_t*>(out_sf.data_ptr<uint16_t>());
+    } else {
+        std::tie(out, out_sf) = allocate_fused_output(p, q);
+    }
     auto lse = torch::empty({p.s_q, p.h_q}, q.options().dtype(torch::kFloat32));
     p.lse = lse.data_ptr<float>();
     ppu::fmha::FmhaProfParam fmha_prof_params;
