@@ -5,6 +5,7 @@
 #include <limits>
 #include "ppu/sparse_native_fp8_attention.cuh"
 #include <ppu/cute/arch/copy_ppu0015_aiu.hpp>
+#include <kerutils/common/api_compat.h>
 
 namespace flashmla::fused_norm_rope_attn_rope_cast_fwd::core_attn {
 namespace {
@@ -1032,7 +1033,41 @@ extern "C" __device__ uint32_t __ppukernel_vmaxu2_u32(uint32_t, uint32_t);
 // PV warps produce disjoint channel ranges. Stage the normalized values in
 // [8-head group, D/32, head within group, D%32] order. A reading warp then
 // owns the complete WO-A scale and its lanes write consecutive four-byte words.
-template<bool PackedHalf = false, bool WideVerify = false, bool FoldWoaScale = false, class Output>
+// Round directly to BF16 before generating MXFP4 codes and scales.
+__device__ __forceinline__ uint2 mxfp4_bf16_word(float4 v) {
+    const auto lo = FLASH_MLA_FLOAT22BF162_RN(make_float2(v.x, v.y));
+    const auto hi = FLASH_MLA_FLOAT22BF162_RN(make_float2(v.z, v.w));
+    return make_uint2(*reinterpret_cast<const uint32_t*>(&lo),
+                      *reinterpret_cast<const uint32_t*>(&hi));
+}
+
+__device__ __forceinline__ uint32_t mxfp4_local_max(uint2 v) {
+    const uint32_t bits = __ppukernel_vmaxu2_u32(v.x & 0x7fff7fffu, v.y & 0x7fff7fffu);
+    return max(bits & 0xffffu, bits >> 16);
+}
+
+__device__ __forceinline__ uint32_t mxfp4_exponent(float amax) {
+    return (__float_as_uint(fmaxf(amax, 1e-10f) / 6.f) + 0x007fffffu) & 0x7f800000u;
+}
+
+__device__ __forceinline__ uint16_t mxfp4_pack_word(uint2 bf16, uint32_t exp) {
+    // FP8 values and unit-bounded KV scale keep the reciprocal normal.
+    const float inv = __uint_as_float(0x7f000000u - exp);
+    const float a = __uint_as_float(bf16.x << 16) * inv;
+    const float b = __uint_as_float(bf16.x & 0xffff0000u) * inv;
+    const float c = __uint_as_float(bf16.y << 16) * inv;
+    const float d = __uint_as_float(bf16.y & 0xffff0000u) * inv;
+    uint16_t packed;
+    asm volatile(
+        "{ .reg .b8 ab, cd;"
+        "cvt.rn.satfinite.e2m1x2.f32 ab, %2, %1;"
+        "cvt.rn.satfinite.e2m1x2.f32 cd, %4, %3;"
+        "mov.b16 %0, {ab, cd}; }"
+        : "=h"(packed) : "f"(a), "f"(b), "f"(c), "f"(d));
+    return packed;
+}
+
+template<bool PackedHalf = false, bool WideVerify = false, bool FoldWoaScale = false, bool Mxfp4Output = false, class Output>
 __device__ __forceinline__ bool store_prepared_channelwise_output(
     const Params& p, int token, int head_group, const Output& acc,
     const float (&row_scales)[8], char* scratch, int warp, int lane,
@@ -1143,8 +1178,46 @@ __device__ __forceinline__ bool store_prepared_channelwise_output(
     }
     const float scale = fmaxf(maximum, 1e-4f) / 448.f;
     const float inverse = 1.f / scale;
-    if (lane == 0) reinterpret_cast<float*>(p.out_sf)[group] = scale;
+    if constexpr (!Mxfp4Output)
+        if (lane == 0) reinterpret_cast<float*>(p.out_sf)[group] = scale;
 
+    if constexpr (Mxfp4Output) {
+        static_assert(!PackedHalf && !WideVerify && !FoldWoaScale);
+        __syncthreads();
+        auto* codes = reinterpret_cast<uint16_t*>(scratch) + warp * 1024;
+        const int row = (head_group * 8 + warp) * p.s_q + token;
+        CUTE_UNROLL
+        for (int pair = 0; pair < 16; ++pair) {
+            const int even = pair / 2 * 4 + (pair & 1);
+            const uint2 lo = mxfp4_bf16_word(values[even]);
+            const uint2 hi = mxfp4_bf16_word(values[even + 2]);
+            uint32_t maxima = mxfp4_local_max(lo) | (mxfp4_local_max(hi) << 16);
+            // The two stripes share the same eight lanes. Reduce both
+            // BF16 magnitudes in a single shuffle and packed max.
+            CUTE_UNROLL
+            for (int delta = 4; delta > 0; delta >>= 1) {
+                const uint32_t other = __shfl_xor_sync(0xffffffff, maxima, delta, 8);
+                maxima = __ppukernel_vmaxu2_u32(maxima, other);
+            }
+            const uint32_t exp_lo = mxfp4_exponent(__uint_as_float(maxima << 16));
+            const uint32_t exp_hi = mxfp4_exponent(__uint_as_float(maxima & 0xffff0000u));
+            const int head = (pair & 1) * 4 + lane / 8;
+            const int scale_word = head * 8 + pair / 2;
+            const int packed_col = scale_word * 16 + (lane & 7);
+            codes[packed_col] = mxfp4_pack_word(lo, exp_lo);
+            codes[packed_col + 8] = mxfp4_pack_word(hi, exp_hi);
+            if ((lane & 7) == 0)
+                reinterpret_cast<uint16_t*>(p.out_sf)[scale_word * p.s_q * p.n_wv_group + row]
+                    = (exp_lo >> 23) | ((exp_hi >> 23) << 8);
+        }
+        __syncwarp();
+        auto* dst = reinterpret_cast<uint4*>(p.out_fp8 + row * 2048);
+        const auto* src = reinterpret_cast<const uint4*>(codes);
+        CUTE_UNROLL
+        for (int chunk = 0; chunk < 4; ++chunk)
+            dst[chunk * 32 + lane] = src[chunk * 32 + lane];
+        return __float_as_uint(scale) >= 0x7f800000u;
+    }
     float merged0, merged1;
     if constexpr (FoldWoaScale) {
         // A finite group maximum bounds the folded factor for any nonzero
@@ -1599,7 +1672,7 @@ __device__ __forceinline__ void load_compact_verify_q(
     }
 }
 
-template<bool Norm, bool FlatCache, bool Channelwise = false, bool ThreeStage = false, bool Prepared = false, bool RotatedQuery = false, bool Scheduled = false, int GuardMargin = -1, bool PrepareHere = false, bool HalfPV = false, bool CompactVerify = false, bool WideVerify = false, bool LaneSum = false, bool WideFusedKeys = false, ProbabilityLayout PLayout = ProbabilityLayout::Interleaved, bool BalanceKV = false, bool BoostInitialGauge = false, bool FoldWoaScale = false, bool PeelFirst = false, bool LargeWideKV = false, bool KnownComplete = false, bool DeepVLookahead = false, WideStageRotation StageRotation = WideStageRotation::None, int GaugeLead = 0, bool UseNativePrologue = true, bool SequentialPV = false, int ColumnVLead = 0, bool BulkQueryCopy = false, bool BulkSnapshot = false, PVWarpRotation RotatePV = PVWarpRotation::None, bool InterleaveKV = false, bool WholeGatherRow = false, int InitialKeyLead = 2, bool PrefetchResidentQuery = false, SparsePrefetch Prefetch = SparsePrefetch::None, bool AtomicClipVote = false>
+template<bool Norm, bool FlatCache, bool Channelwise = false, bool ThreeStage = false, bool Prepared = false, bool RotatedQuery = false, bool Scheduled = false, int GuardMargin = -1, bool PrepareHere = false, bool HalfPV = false, bool CompactVerify = false, bool WideVerify = false, bool LaneSum = false, bool WideFusedKeys = false, ProbabilityLayout PLayout = ProbabilityLayout::Interleaved, bool BalanceKV = false, bool BoostInitialGauge = false, bool FoldWoaScale = false, bool PeelFirst = false, bool LargeWideKV = false, bool KnownComplete = false, bool DeepVLookahead = false, WideStageRotation StageRotation = WideStageRotation::None, int GaugeLead = 0, bool UseNativePrologue = true, bool SequentialPV = false, int ColumnVLead = 0, bool BulkQueryCopy = false, bool BulkSnapshot = false, PVWarpRotation RotatePV = PVWarpRotation::None, bool InterleaveKV = false, bool WholeGatherRow = false, int InitialKeyLead = 2, bool PrefetchResidentQuery = false, SparsePrefetch Prefetch = SparsePrefetch::None, bool AtomicClipVote = false, bool Mxfp4Output = false>
 __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int* refresh_out, char* smem, int retry_token) {
     constexpr int BM = 64, DQK = 512, DenseThreads = WideVerify ? 512 : Threads, BlockN = WideVerify ? 128 : 64;
     constexpr int PackedPrefix = CompactVerify ? 10 : 16;
@@ -2495,7 +2568,7 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
     __syncthreads();
     if constexpr (Channelwise && FlatCache && !Norm) {
         if constexpr (Prepared || Scheduled)
-            store_prepared_channelwise_output<HalfPV, WideVerify, FoldWoaScale>(
+            store_prepared_channelwise_output<HalfPV, WideVerify, FoldWoaScale, Mxfp4Output>(
                 p, q_token, head_group, acc_o, rs, smem, pv_warp, lane, sRunSum);
         else
             store_channelwise_fragment(p, q_token, head_group, acc_o, rs, smem, wp, lane);
@@ -2517,7 +2590,7 @@ __device__ __forceinline__ void mega_fp8_decode_body(Params p, int n_tiles, int*
     }
 }
 
-template<bool Norm, bool FlatCache, bool Channelwise = false, bool ThreeStage = false, bool Prepared = false, bool RotatedQuery = false, bool Scheduled = false, int GuardMargin = -1, bool PrepareHere = false, bool HalfPV = false, bool CompactVerify = false, bool WideVerify = false, bool LaneSum = false, bool WideFusedKeys = false, ProbabilityLayout PLayout = ProbabilityLayout::Interleaved, bool BalanceKV = false, bool BoostInitialGauge = false, bool FoldWoaScale = false, bool PeelFirst = false, bool LargeWideKV = false, bool DeepVLookahead = false, WideStageRotation StageRotation = WideStageRotation::None, int GaugeLead = 0, bool UseNativePrologue = true, bool SequentialPV = false, int ColumnVLead = 0, bool BulkQueryCopy = false, bool BulkSnapshot = false, PVWarpRotation RotatePV = PVWarpRotation::None, bool InterleaveKV = false, bool WholeGatherRow = false, int InitialKeyLead = 2, bool PrefetchResidentQuery = false, SparsePrefetch Prefetch = SparsePrefetch::None, bool AtomicClipVote = false>
+template<bool Norm, bool FlatCache, bool Channelwise = false, bool ThreeStage = false, bool Prepared = false, bool RotatedQuery = false, bool Scheduled = false, int GuardMargin = -1, bool PrepareHere = false, bool HalfPV = false, bool CompactVerify = false, bool WideVerify = false, bool LaneSum = false, bool WideFusedKeys = false, ProbabilityLayout PLayout = ProbabilityLayout::Interleaved, bool BalanceKV = false, bool BoostInitialGauge = false, bool FoldWoaScale = false, bool PeelFirst = false, bool LargeWideKV = false, bool DeepVLookahead = false, WideStageRotation StageRotation = WideStageRotation::None, int GaugeLead = 0, bool UseNativePrologue = true, bool SequentialPV = false, int ColumnVLead = 0, bool BulkQueryCopy = false, bool BulkSnapshot = false, PVWarpRotation RotatePV = PVWarpRotation::None, bool InterleaveKV = false, bool WholeGatherRow = false, int InitialKeyLead = 2, bool PrefetchResidentQuery = false, SparsePrefetch Prefetch = SparsePrefetch::None, bool AtomicClipVote = false, bool Mxfp4Output = false>
 __global__ __launch_bounds__(WideVerify ? 512 : Threads, WideVerify ? 1 : CompactVerify ? 3 : 2)
 void mega_fp8_decode_kernel(Params p, int n_tiles, int* rows) {
 
@@ -2532,13 +2605,13 @@ void mega_fp8_decode_kernel(Params p, int n_tiles, int* rows) {
         constexpr unsigned Complete = 0x83ff0802u;
         if ((descriptor & CountsAndValidity) == Complete) {
             mega_fp8_decode_body<Norm, FlatCache, Channelwise, ThreeStage, Prepared, RotatedQuery,
-                                 Scheduled, GuardMargin, PrepareHere, HalfPV, CompactVerify, WideVerify, LaneSum, WideFusedKeys, PLayout, BalanceKV, BoostInitialGauge, FoldWoaScale, PeelFirst, LargeWideKV, true, DeepVLookahead, StageRotation, GaugeLead, UseNativePrologue, SequentialPV, ColumnVLead, BulkQueryCopy, BulkSnapshot, RotatePV, InterleaveKV, WholeGatherRow, InitialKeyLead, PrefetchResidentQuery, Prefetch, AtomicClipVote>(
+                                 Scheduled, GuardMargin, PrepareHere, HalfPV, CompactVerify, WideVerify, LaneSum, WideFusedKeys, PLayout, BalanceKV, BoostInitialGauge, FoldWoaScale, PeelFirst, LargeWideKV, true, DeepVLookahead, StageRotation, GaugeLead, UseNativePrologue, SequentialPV, ColumnVLead, BulkQueryCopy, BulkSnapshot, RotatePV, InterleaveKV, WholeGatherRow, InitialKeyLead, PrefetchResidentQuery, Prefetch, AtomicClipVote, Mxfp4Output>(
                 p, n_tiles, rows, smem, -1);
             return;
         }
     }
     mega_fp8_decode_body<Norm, FlatCache, Channelwise, ThreeStage, Prepared, RotatedQuery,
-                         Scheduled, GuardMargin, PrepareHere, HalfPV, CompactVerify, WideVerify, LaneSum, WideFusedKeys, PLayout, BalanceKV, BoostInitialGauge, FoldWoaScale, PeelFirst, LargeWideKV, false, DeepVLookahead, StageRotation, GaugeLead, UseNativePrologue, SequentialPV, ColumnVLead, BulkQueryCopy, BulkSnapshot, RotatePV, InterleaveKV, WholeGatherRow, InitialKeyLead, PrefetchResidentQuery, Prefetch, AtomicClipVote>(
+                         Scheduled, GuardMargin, PrepareHere, HalfPV, CompactVerify, WideVerify, LaneSum, WideFusedKeys, PLayout, BalanceKV, BoostInitialGauge, FoldWoaScale, PeelFirst, LargeWideKV, false, DeepVLookahead, StageRotation, GaugeLead, UseNativePrologue, SequentialPV, ColumnVLead, BulkQueryCopy, BulkSnapshot, RotatePV, InterleaveKV, WholeGatherRow, InitialKeyLead, PrefetchResidentQuery, Prefetch, AtomicClipVote, Mxfp4Output>(
         p, n_tiles, rows, smem, -1);
 }
 
@@ -2987,6 +3060,9 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
         && width == 640 && pitch == 672
         && p.s_q >= 32 && p.s_q <= 2048 && power_of_two_rows;
     const int margin = use_scheduled ? guarded_probability_margin() : -1;
+
+    TORCH_CHECK(!p.mxfp4_output || (use_scheduled && margin == 4 && p.kv_scale <= 1.f && !half_pv_enabled(false, p.s_q)),
+        "MXFP4 requires the scheduled FP32 PV Verify path");
     const bool aligned_query = (reinterpret_cast<uintptr_t>(p.q) & 127) == 0 && (p.stride_q_s_q & 127) == 0;
     const bool aligned_snapshot = (reinterpret_cast<uintptr_t>(rows) & 127) == 0;
     // Fold the snapshot launch into the first attention CTA at 32 or 64 Q rows.
@@ -3156,6 +3232,17 @@ void run_native_fp8_verify(const Params& p, int width, int pitch, int* rows, boo
         const int arena = split_heads ? 80 * 1024 : Shared;
         C10_CUDA_CHECK(hggcFuncSetAttribute(window, hggcFuncAttributeMaxDynamicSharedMemorySize, arena));
         window<<<p.s_q, Threads, arena, p.stream>>>(prepared);
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+        return;
+    }
+    if (p.mxfp4_output) {
+        auto kernel = mega_fp8_decode_kernel<false, true, true, true, true, true, true, 4,
+            false, false, false, false, true, false, ProbabilityLayout::Matrix,
+            false, false, false, false, false, false, WideStageRotation::None,
+            0, true, false, 0, false, false, PVWarpRotation::None, false, false,
+            2, false, SparsePrefetch::None, false, true>;
+        C10_CUDA_CHECK(hggcFuncSetAttribute(kernel, hggcFuncAttributeMaxDynamicSharedMemorySize, shared));
+        kernel<<<p.s_q, Threads, shared, p.stream>>>(prepared, width / 64, nullptr);
         C10_CUDA_KERNEL_LAUNCH_CHECK();
         return;
     }
